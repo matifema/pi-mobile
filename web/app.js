@@ -46,6 +46,8 @@ const S = {
   attachments: [],
   tools: new Map(),
   openTools: new Set(),
+  openRuns: new Set(),
+  closedRuns: new Set(),
   extStatus: new Map(),
   sheet: null,
   sheetGen: 0,
@@ -522,7 +524,10 @@ function renderTranscript() {
   $("empty").hidden = !empty;
   transcript.classList.toggle("is-empty", empty);
 
-  for (const message of visible) appendMessage(thread, message);
+  for (const segment of segmentMessages(visible)) {
+    if (segment.group) appendRunGroup(thread, segment);
+    else appendMessage(thread, segment.messages[0]);
+  }
   if (S.live) syncLive();
 
   if (S.nearBottom) {
@@ -530,6 +535,115 @@ function renderTranscript() {
   } else {
     transcript.scrollTop = previousScroll;
   }
+}
+
+function isSilentAssistant(message) {
+  if (!message || message.role !== "assistant") return false;
+  const content = Array.isArray(message.content) ? message.content : [];
+  if (!content.length) return false;
+  return content.every((block) => block && (block.type === "thinking" || block.type === "toolCall"));
+}
+
+// A "run" is consecutive assistant messages that only think and call tools, plus their results.
+// When the agent has not spoken yet, all of that collapses into one line.
+function segmentMessages(messages) {
+  const segments = [];
+  let index = 0;
+  while (index < messages.length) {
+    const message = messages[index];
+    if (!isSilentAssistant(message)) {
+      segments.push({ group: false, messages: [message] });
+      index += 1;
+      continue;
+    }
+    let end = index;
+    while (end < messages.length) {
+      const next = messages[end];
+      if (isSilentAssistant(next) || next.role === "toolResult") end += 1;
+      else break;
+    }
+    const slice = messages.slice(index, end);
+    segments.push({
+      group: true,
+      messages: slice,
+      key: `${slice[0].id || slice[0].timestamp || index}`,
+    });
+    index = end;
+  }
+  return segments;
+}
+
+function countedRun(segment) {
+  let thoughts = 0;
+  let tools = 0;
+  for (const message of segment.messages) {
+    if (message.role !== "assistant") continue;
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (!block) continue;
+      if (block.type === "thinking") thoughts += 1;
+      else if (block.type === "toolCall") tools += 1;
+    }
+  }
+  return { thoughts, tools };
+}
+
+function updateRunGroup(group) {
+  const tools = group.querySelectorAll(".tool").length;
+  const running = group.querySelectorAll('.tool[data-status="running"], .tool[data-status="pending"]').length;
+  const failed = group.querySelectorAll('.tool[data-status="error"]').length;
+  const thoughts = Number(group.dataset.thoughts || 0);
+  const parts = [];
+  if (thoughts) parts.push(`thought ${thoughts} ${thoughts === 1 ? "time" : "times"}`);
+  if (tools) parts.push(`used ${tools} ${tools === 1 ? "tool" : "tools"}`);
+  if (failed) parts.push(`${failed} failed`);
+  if (running) parts.push(`${running} running`);
+  group.dataset.status = running ? "running" : failed ? "error" : "done";
+  const summary = group.querySelector(".run-summary");
+  if (summary) summary.textContent = parts.join(" · ") || "activity";
+}
+
+function refreshRunGroup(node) {
+  const group = node.closest(".run-group");
+  if (group) updateRunGroup(group);
+}
+
+function appendRunGroup(parent, segment) {
+  const thoughts = countedRun(segment).thoughts;
+  const group = h("details", { class: "run-group", dataset: { thoughts: String(thoughts) } });
+  const summary = h("summary", { class: "run-summary" });
+  const body = h("div", { class: "run-body" });
+  group.append(summary, body);
+  parent.append(group);
+
+  for (const message of segment.messages) {
+    if (message.role === "assistant") {
+      for (const block of Array.isArray(message.content) ? message.content : []) {
+        const el = renderContentBlock(block, message.usage?.reasoning);
+        if (el) body.append(el);
+      }
+    } else {
+      appendMessage(body, message);
+    }
+  }
+
+  const running = group.querySelector('.tool[data-status="running"], .tool[data-status="pending"]');
+  group.open = S.openRuns.has(segment.key) || (Boolean(running) && !S.closedRuns.has(segment.key));
+  // Record only deliberate toggles; setting `.open` above also fires `toggle`.
+  const remember = () =>
+    setTimeout(() => {
+      if (group.open) {
+        S.openRuns.add(segment.key);
+        S.closedRuns.delete(segment.key);
+      } else {
+        S.openRuns.delete(segment.key);
+        S.closedRuns.add(segment.key);
+      }
+    }, 0);
+  summary.addEventListener("click", remember);
+  summary.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") remember();
+  });
+  updateRunGroup(group);
 }
 
 function appendMessage(parent, message) {
@@ -654,9 +768,22 @@ function estimateTokens(text) {
   return Math.max(0, Math.round(String(text || "").length / 4));
 }
 
+const CUSTOM_LABELS = {
+  "subagent-notify": "worker done",
+  "subagent-completion-unanswered": "worker · unanswered",
+  "subagent-completion-unhandled": "worker · unhandled",
+  "subagent-incremental-child-notify": "worker",
+  "subagent-wait-subscription": "worker",
+  "subagent-supervisor-blocked": "worker · blocked",
+  "subagent-supervisor-unanswered": "worker · unanswered",
+  "subagent_watchdog_clarification": "worker · needs input",
+  "subagent-watchdog-warning": "worker · warning",
+  "subagent-compaction-resume": "worker",
+};
+
 function renderCustomMessage(message) {
   const node = h("div", { class: "notice" });
-  node.append(h("span", { class: "notice-tag", text: message.customType || "extension" }));
+  node.append(h("span", { class: "notice-tag", text: CUSTOM_LABELS[message.customType] || message.customType || "extension" }));
   const text = messageText(message);
   if (text) node.append(h("div", { class: "prose", html: renderMarkdown(text) }));
   return node;
@@ -732,6 +859,7 @@ function toolSummary(call) {
   }
   const args = call.arguments || {};
   if (typeof args === "string") return oneLine(args);
+  if (call.name === "subagent") return subagentSummary(args);
   const picked =
     args.command ?? args.file_path ?? args.path ?? args.pattern ?? args.query ?? args.url ?? args.description ?? args.name ?? args.prompt;
   if (picked !== undefined && picked !== null) return oneLine(picked);
@@ -739,6 +867,15 @@ function toolSummary(call) {
   if (!key) return "";
   const value = args[key];
   return oneLine(typeof value === "string" ? value : JSON.stringify(value));
+}
+
+function subagentSummary(args) {
+  const who =
+    args.agent ||
+    (Array.isArray(args.agents) ? args.agents.filter((item) => typeof item === "string").join(", ") : "") ||
+    (Array.isArray(args.tasks) ? `${args.tasks.length} tasks` : "");
+  const what = typeof args.task === "string" ? args.task : "";
+  return oneLine([who, what].filter(Boolean).join(" · "), 110);
 }
 
 function contentParts(content) {
@@ -768,6 +905,116 @@ function downloadHref(path, inline = false) {
   return `/api/file?path=${encodeURIComponent(path)}${inline ? "&inline=1" : ""}`;
 }
 
+function isWorkerTool(call, info) {
+  const details = info?.details;
+  if (!details || typeof details !== "object") return false;
+  if (call?.name === "subagent") return true;
+  return (
+    Array.isArray(details.results) &&
+    details.results.some((item) => item && typeof item === "object" && ("agent" in item || "progressSummary" in item))
+  );
+}
+
+function workerList(details) {
+  if (!details || typeof details !== "object") return [];
+  if (Array.isArray(details.progress) && details.progress.length) return details.progress;
+  if (Array.isArray(details.results) && details.results.length) return details.results;
+  if (Array.isArray(details.runs) && details.runs.length) return details.runs;
+  return [];
+}
+
+function workerState(item) {
+  const progress = item?.progress && typeof item.progress === "object" ? item.progress : {};
+  const raw = String(progress.status || item?.status || "").toLowerCase();
+  if (["completed", "complete", "done", "success", "succeeded"].includes(raw)) return { kind: "done", label: "done" };
+  if (["cancelled", "canceled", "aborted", "interrupted", "stopped"].includes(raw)) return { kind: "muted", label: raw || "cancelled" };
+  if (["failed", "error", "timeout", "timed_out"].includes(raw)) return { kind: "error", label: raw === "timed_out" ? "timeout" : raw || "failed" };
+  if (typeof item?.exitCode === "number" && !raw) return item.exitCode === 0 ? { kind: "done", label: "done" } : { kind: "error", label: `exit ${item.exitCode}` };
+  if (raw) return { kind: "running", label: raw };
+  return { kind: "running", label: "running" };
+}
+
+function workerPanel(call, info, node) {
+  if (!isWorkerTool(call, info)) return null;
+  const details = info.details;
+  const list = workerList(details);
+  const open = node._workerOpen || (node._workerOpen = new Set());
+
+  const panel = h("div", { class: "workers" });
+  if (!list.length) {
+    if (!details.asyncId) return null;
+    panel.append(h("div", { class: "workers-mode", text: `async · ${String(details.asyncId).slice(0, 8)} · detached` }));
+    return panel;
+  }
+  if (details.mode) {
+    const label = list.length > 1 ? `${details.mode} · ${list.length} workers` : details.mode;
+    panel.append(h("div", { class: "workers-mode", text: label }));
+  }
+
+  list.forEach((item, index) => {
+    const progress = { ...(item && typeof item === "object" ? item : {}), ...(item?.progress || {}) };
+    const state = workerState(item);
+    const agent = oneLine(progress.agent || item?.agent || "worker", 32);
+    const model = oneLine(item?.model || progress.model || "", 40);
+    const tokens = Number(progress.tokens ?? item?.progressSummary?.tokens ?? item?.usage?.total ?? 0);
+    const toolCount = Number(progress.toolCount ?? item?.progressSummary?.toolCount ?? 0);
+    const duration = Number(progress.durationMs ?? item?.progressSummary?.durationMs ?? 0);
+    const meta = [
+      toolCount ? `${toolCount} ${toolCount === 1 ? "tool" : "tools"}` : "",
+      tokens ? `${formatTokens(tokens)} tok` : "",
+      duration ? formatDuration(duration) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const row = h("div", { class: "worker", dataset: { status: state.kind } });
+    const head = h(
+      "button",
+      { class: "worker-head", type: "button", "aria-expanded": open.has(index) ? "true" : "false" },
+      h("span", { class: "worker-dot" }),
+      h("span", { class: "worker-agent", text: agent }),
+      h("span", { class: "worker-state", text: state.label }),
+      h("span", { class: "worker-meta", text: meta }),
+      h("span", { class: "worker-chev", text: "›", "aria-hidden": "true" })
+    );
+    const body = h("div", { class: "worker-body" });
+    body.hidden = !open.has(index);
+
+    const task = oneLine(item?.task && item.task !== "[prompt redacted]" ? item.task : "", 260);
+    if (task) body.append(h("p", { class: "worker-task", text: task }));
+
+    const recent = Array.isArray(progress.recentTools) ? progress.recentTools.slice(-5) : [];
+    if (recent.length) {
+      const tools = h("div", { class: "worker-tools" });
+      for (const entry of recent) {
+        const name = typeof entry?.tool === "string" ? entry.tool : "tool";
+        const args = oneLine(typeof entry?.args === "string" ? entry.args : "", 90);
+        tools.append(h("div", { class: "worker-tool" }, h("span", { text: name }), args ? h("span", { class: "worker-tool-arg", text: args }) : null));
+      }
+      body.append(tools);
+    }
+
+    if (model) body.append(h("div", { class: "worker-fact" }, h("span", { text: "model" }), h("code", { text: model })));
+    const exit = typeof item?.exitCode === "number" ? `exit ${item.exitCode}` : "";
+    if (exit) body.append(h("div", { class: "worker-fact" }, h("span", { text: "status" }), h("code", { text: exit })));
+
+    const output = String(item?.finalOutput || (Array.isArray(progress.recentOutput) ? progress.recentOutput.slice(-10).join("\n") : "")).trim();
+    if (output) body.append(h("pre", { class: "worker-output", text: output }));
+
+    head.addEventListener("click", () => {
+      const next = body.hidden;
+      body.hidden = !next;
+      head.setAttribute("aria-expanded", String(next));
+      if (next) open.add(index);
+      else open.delete(index);
+    });
+    row.append(head, body);
+    panel.append(row);
+  });
+
+  return panel;
+}
+
 function toolCard(call, info) {
   const data = info || { status: "pending", output: "", images: [] };
   const node = h("article", { class: "tool", dataset: { toolId: call.id, status: data.status || "pending" } });
@@ -787,11 +1034,12 @@ function toolCard(call, info) {
   // Sibling of the button, not nested inside it: interactive elements can't nest.
   const dl = h("a", { class: "tool-dl", title: "Download file", hidden: true, html: ICONS.download });
   const out = h("pre", { class: "tool-out" });
+  const workers = h("div", { class: "workers", hidden: true });
   const note = h("div", { class: "tool-note" });
   const imgs = h("div", { class: "tool-imgs" });
-  const body = h("div", { class: "tool-body" }, out, note, imgs);
+  const body = h("div", { class: "tool-body" }, workers, out, note, imgs);
   node.append(h("div", { class: "tool-row" }, head, dl), body);
-  node._refs = { head, nameEl, argEl, durationEl, body, out, note, imgs, dl };
+  node._refs = { head, nameEl, argEl, durationEl, body, out, workers, note, imgs, dl };
   node._call = call;
   node._open = false;
   head.addEventListener("click", () => {
@@ -833,6 +1081,14 @@ function paintToolCard(node, call, info, initial = false) {
 
   const output = typeof info?.output === "string" ? info.output : "";
   refs.out.textContent = output;
+
+  refs.workers.textContent = "";
+  const workers = workerPanel(call, info, node);
+  refs.workers.hidden = !workers;
+  if (workers) refs.workers.append(workers);
+  // "(running...)" is the subagent tool's placeholder; the live worker rows say it better.
+  refs.out.hidden = Boolean(workers) && !output.trim().replace("(running...)", "").trim();
+
   const noteText =
     info?.note || (!output ? (status === "running" ? "running…" : status === "error" ? "failed" : "") : "");
   refs.note.textContent = noteText;
@@ -862,6 +1118,7 @@ function updateToolCard(id) {
   const card = findToolCard(id);
   if (!card) return false;
   paintToolCard(card, card._call, S.tools.get(id) || { status: "pending", output: "", images: [] });
+  refreshRunGroup(card);
   return true;
 }
 
@@ -878,11 +1135,13 @@ function applyToolResult(message) {
     status: message.isError ? "error" : "done",
     output: text || existing.output || "",
     images: images.length ? images : existing.images || [],
+    details: message.details ?? existing.details,
     durationMs: message.durationMs ?? existing.durationMs,
   });
   const card = findToolCard(message.toolCallId);
   if (!card) return false;
   paintToolCard(card, card._call, S.tools.get(message.toolCallId));
+  refreshRunGroup(card);
   return true;
 }
 
@@ -893,6 +1152,7 @@ function renderOrphanToolResult(message) {
     status: message.isError ? "error" : "done",
     output: text,
     images,
+    details: message.details,
     durationMs: message.durationMs,
   });
 }
@@ -1171,6 +1431,7 @@ function onRecord(record, seq) {
         status: "running",
         output: text || existing.output || "",
         images: images.length ? images : existing.images || [],
+        details: record.partialResult?.details ?? existing.details,
       });
       updateToolCard(record.toolCallId);
       break;
@@ -1183,6 +1444,7 @@ function onRecord(record, seq) {
         status: record.isError ? "error" : "done",
         output: text || existing.output || "",
         images: images.length ? images : existing.images || [],
+        details: record.result?.details ?? existing.details,
         durationMs: record.durationMs ?? existing.durationMs,
       });
       updateToolCard(record.toolCallId);
@@ -2377,26 +2639,139 @@ function queueDialogs() {
   openDialog(dialog);
 }
 
+const MULTI_SELECT_PLACEHOLDER = "1,3; custom answer";
+
+function splitDialogTitle(title) {
+  const raw = String(title || "");
+  const match = raw.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
+  return match ? { header: match[1].trim(), body: match[2] } : { header: "", body: raw };
+}
+
+function dialogQuestion(title) {
+  const { header, body } = splitDialogTitle(title);
+  // Single-select previews are appended as `--- 1. Label preview ---` blocks.
+  const cut = body.search(/\n\s*---\s*\d+\./);
+  return { header, question: (cut >= 0 ? body.slice(0, cut) : body).trim() };
+}
+
+function dialogPreviews(title) {
+  const { body } = splitDialogTitle(title);
+  const previews = [];
+  const pattern = /---\s*(\d+)\.\s*(.*?)\s*preview\s*---\n([\s\S]*?)(?=\n\s*---\s*\d+\.\s*|$)/g;
+  for (const match of body.matchAll(pattern)) {
+    previews.push({ index: Number(match[1]), label: match[2].trim(), text: match[3].trim() });
+  }
+  return previews;
+}
+
+function optionParts(text) {
+  const match = String(text || "").match(/^\d+\.\s+(.*?)\s+—\s+(.*)$/);
+  return match ? { label: match[1].trim(), description: match[2].trim() } : { label: String(text || ""), description: "" };
+}
+
+// ask_user_question turns multiSelect into ui.input with a fixed placeholder and numbered rows.
+function parseMultiSelect(dialog) {
+  if (dialog.method !== "input") return null;
+  const placeholder = String(dialog.placeholder || "").trim();
+  const instructed = /Enter the numbers of all that apply/i.test(dialog.title || "");
+  if (placeholder !== MULTI_SELECT_PLACEHOLDER && !instructed) return null;
+  const { header, body } = splitDialogTitle(dialog.title);
+  const question = [];
+  let options = null;
+  for (const line of body.split("\n")) {
+    const match = line.match(/^(\d+)\.\s+(.*?)\s+—\s+(.*)$/);
+    if (match && Number(match[1]) === (options ? options.length + 1 : 1)) {
+      options = options || [];
+      options.push({ label: match[2].trim(), description: match[3].trim() });
+      continue;
+    }
+    if (!options) question.push(line);
+  }
+  if (!options || !options.length) return null;
+  return { header, question: question.join("\n").trim(), options };
+}
+
 function openDialog(dialog) {
   closePalette();
   S.activeDialog = dialog.id;
   const method = dialog.method;
   const body = h("div");
+  const multi = parseMultiSelect(dialog);
+  const asked = multi ? { header: multi.header, question: multi.question } : dialogQuestion(dialog.title);
+  let readValue = null;
+
+  if (asked.question) body.append(h("p", { class: "dialog-question", text: asked.question }));
 
   if (method === "confirm") {
+    body.textContent = "";
     body.append(h("p", { class: "dialog-msg", text: dialog.message || dialog.title || "Continue?" }));
   } else if (method === "select") {
     if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
     for (const option of dialog.options) {
+      const { label, description } = optionParts(option);
       const row = h(
         "button",
         { class: "row", type: "button" },
-        h("span", { class: "row-main" }, h("span", { class: "row-title", text: String(option) })),
+        h(
+          "span",
+          { class: "row-main" },
+          h("span", { class: "row-title", text: label }),
+          description ? h("span", { class: "row-sub", text: description }) : null
+        ),
         h("span", { class: "row-chev", text: "›", "aria-hidden": "true" })
       );
       row.addEventListener("click", () => respondDialog(dialog, { value: option }));
       body.append(row);
     }
+    // RPC has no side-by-side pane; keep previews available behind a disclosure.
+    const previews = dialogPreviews(dialog.title);
+    if (previews.length) {
+      const box = h("details", { class: "dialog-previews" });
+      box.append(h("summary", { text: `previews · ${previews.length}` }));
+      for (const preview of previews) {
+        box.append(
+          h(
+            "div",
+            { class: "preview-block" },
+            h("div", { class: "preview-label", text: `${preview.index}. ${preview.label}` }),
+            h("div", { class: "prose", html: renderMarkdown(preview.text) })
+          )
+        );
+      }
+      body.append(box);
+    }
+  } else if (method === "input" && multi) {
+    if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
+    const boxes = [];
+    const list = h("div", { class: "check-list" });
+    multi.options.forEach((option, index) => {
+      const box = h("input", { type: "checkbox", class: "check-box", value: String(index + 1) });
+      boxes.push(box);
+      list.append(
+        h(
+          "label",
+          { class: "check-row" },
+          h("span", { class: "check-box-wrap" }, box, h("span", { class: "check-mark", html: ICONS.check })),
+          h(
+            "span",
+            { class: "check-main" },
+            h("span", { class: "check-label", text: option.label }),
+            option.description ? h("span", { class: "check-desc", text: option.description }) : null
+          )
+        )
+      );
+    });
+    body.append(list);
+    const custom = h("textarea", { class: "field field-short", rows: 2, placeholder: "custom answer (optional)" });
+    body.append(h("label", { class: "field-label", text: "other" }), custom);
+    // The extension parses "1,3; custom text"; an empty string is a deliberate empty commit.
+    readValue = () => {
+      const picked = boxes.filter((box) => box.checked).map((box) => box.value);
+      const extra = custom.value.trim();
+      const selection = picked.join(",");
+      if (selection && extra) return `${selection}; ${extra}`;
+      return selection || extra;
+    };
   } else if (method === "input") {
     if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
     const field = h("textarea", {
@@ -2413,12 +2788,15 @@ function openDialog(dialog) {
       }
     });
     body.append(h("label", { class: "field-label", text: "response" }), field);
+    readValue = () => field.value;
   } else if (method === "editor") {
     if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
     const field = h("textarea", { class: "field", rows: 7, "data-autofocus": "true" });
     field.value = dialog.prefill || "";
     body.append(h("label", { class: "field-label", text: "editor" }), field);
+    readValue = () => field.value;
   } else {
+    body.textContent = "";
     body.append(h("p", { class: "dialog-msg", text: dialog.message || `Unsupported dialog: ${method}` }));
   }
 
@@ -2438,7 +2816,8 @@ function openDialog(dialog) {
         class: "btn btn-primary",
         onClick: () => {
           const field = body.querySelector(".field");
-          respondDialog(dialog, { value: field ? field.value : "" });
+          const value = readValue ? readValue() : field ? field.value : "";
+          respondDialog(dialog, { value });
         },
       },
     ];
@@ -2446,10 +2825,14 @@ function openDialog(dialog) {
     actions = [{ label: "Dismiss", class: "btn", onClick: () => respondDialog(dialog, { cancelled: true }) }];
   }
 
+  const title =
+    method === "confirm"
+      ? dialog.title || "Extension request"
+      : asked.header || (multi ? "Choose one or more" : method === "select" ? "Choose an option" : "Extension request");
   openSheet({
     dialog: true,
-    kicker: `extension · ${method}`,
-    title: dialog.title || "Extension request",
+    kicker: `extension · ${multi ? "select" : method}`,
+    title,
     body,
     actions,
   });
@@ -2630,6 +3013,16 @@ function mockDialog(method) {
   if (method === "editor") {
     return { ...base, title: "Edit the instructions", message: "These are sent as the next prompt.", prefill: "Prefer minimal diffs.\nKeep the watcher tests under 100ms." };
   }
+  if (method === "multi") {
+    return {
+      ...base,
+      method: "input",
+      placeholder: "1,3; custom answer",
+      title:
+        "[Toppings] Which toppings?\n\n1. Cheese — dairy\n2. Olives — salty\n3. Basil — herb\n\n" +
+        'Enter the numbers of all that apply, comma-separated (e.g. "1,3"). Add "; custom answer" to include your own text, or type only custom text.',
+    };
+  }
   return {
     ...base,
     method: "select",
@@ -2756,6 +3149,55 @@ function initMock() {
     },
     { role: "toolResult", toolCallId: "call_grep_2", toolName: "grep", content: [{ type: "text", text: "No matches found for /setTimeout\\(.*3000/ in src/ or test/.\n\nChecked 84 files in 96ms." }], isError: true, timestamp: now - 389900 },
     {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: [
+        { type: "thinking", thinking: "Before patching, check how cleanup is sequenced in the watcher." },
+        { type: "toolCall", id: "call_read_5", name: "read", arguments: { path: "src/watch.ts" } },
+        { type: "toolCall", id: "call_bash_6", name: "bash", arguments: { command: "rg -n 'close\\(' src/watch.ts" } },
+      ],
+      usage: { reasoning: 210, totalTokens: 260 },
+      stopReason: "toolUse",
+      timestamp: now - 340000,
+    },
+    { role: "toolResult", toolCallId: "call_read_5", toolName: "read", content: [{ type: "text", text: "1  export function watchTree(dir: string, opts: Options) {\n2    const watcher = chokidar.watch(dir, { ignoreInitial: true });\n3    return { close: () => watcher.close(), on: watcher.on.bind(watcher) };" }], isError: false, durationMs: 18, timestamp: now - 339980 },
+    { role: "toolResult", toolCallId: "call_bash_6", toolName: "bash", content: [{ type: "text", text: "3:    return { close: () => watcher.close(), on: watcher.on.bind(watcher) };" }], isError: false, durationMs: 42, timestamp: now - 339940 },
+    {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: [
+        { type: "thinking", thinking: "The close handler exists, so the failure is ordering in afterEach. I can delegate the review." },
+        { type: "toolCall", id: "call_subagent_7", name: "subagent", arguments: { agent: "reviewer", task: "Review the watcher cleanup ordering and list risks.", async: false } },
+      ],
+      usage: { reasoning: 120, totalTokens: 190 },
+      stopReason: "toolUse",
+      timestamp: now - 300000,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "call_subagent_7",
+      toolName: "subagent",
+      content: [{ type: "text", text: "Run fan-out: 1/64 used, 63 remaining\nNo blockers: close() runs first and rm() is awaited." }],
+      details: {
+        mode: "single",
+        results: [
+          {
+            index: 0,
+            agent: "reviewer",
+            task: "Review the watcher cleanup ordering and list risks.",
+            model: "claude-sonnet-4:high",
+            exitCode: 0,
+            finalOutput: "No blockers: close() runs first and rm() is awaited.\nResidual risk: a write that lands between close() and rm().",
+            usage: { input: 820, output: 240, total: 1060 },
+            progressSummary: { toolCount: 2, tokens: 1840, durationMs: 12400 },
+          },
+        ],
+      },
+      isError: false,
+      durationMs: 12400,
+      timestamp: now - 287000,
+    },
+    {
       role: "user",
       content: "Try the flaky test in isolation, then compare the three runs.",
       timestamp: now - 240000,
@@ -2850,7 +3292,7 @@ function initMock() {
 
   const dialogParam = params.get("dialog");
   if (dialogParam !== "0") {
-    const method = ["select", "confirm", "input", "editor"].includes(dialogParam) ? dialogParam : "select";
+    const method = ["select", "confirm", "input", "editor", "multi"].includes(dialogParam) ? dialogParam : "select";
     S.dialogs = [mockDialog(method)];
   }
 

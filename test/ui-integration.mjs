@@ -190,6 +190,46 @@ for (const [name, viewport] of [
   check(layout.scrollWidth <= layout.innerWidth && !layout.offenders.length, `mock ${name} has no horizontal overflow`);
   await mockPage.screenshot({ path: `${OUT}/app-${name}-mock.png` });
 
+  if (name === "mobile") {
+    const run = await mockPage.evaluate(() => {
+      const group = document.querySelector(".run-group");
+      return group ? { open: group.open, text: group.querySelector(".run-summary")?.textContent || "" } : null;
+    });
+    check(Boolean(run) && !run.open, "thinking/tool runs collapse to one line");
+    check(
+      /thought \d+ times?/.test(run?.text || "") && /used \d+ tools?/.test(run?.text || ""),
+      "run line counts thoughts and tools"
+    );
+    await mockPage.click(".run-group > summary");
+    await mockPage.waitForTimeout(250);
+    check((await mockPage.$$eval(".run-group .tool", (els) => els.length)) >= 3, "the run expands to its tool cards");
+    await mockPage.$eval('.tool[data-tool-id="call_subagent_7"] .tool-head', (el) => el.click());
+    await mockPage.waitForTimeout(200);
+    const worker = await mockPage.evaluate(() => {
+      const card = document.querySelector('.tool[data-tool-id="call_subagent_7"]');
+      return card ? { rows: card.querySelectorAll(".worker").length, text: card.querySelector(".worker-head")?.textContent || "" } : null;
+    });
+    check(worker?.rows === 1, "subagent card lists its worker");
+    check(/reviewer/.test(worker?.text || "") && /tok/.test(worker?.text || ""), "worker row shows agent, tokens and duration");
+    await mockPage.screenshot({ path: `${OUT}/app-mobile-run.png` });
+
+    const multiPage = await ctx.newPage();
+    watch(multiPage);
+    await multiPage.goto(`${BASE}/?mock=1&dialog=multi`, { waitUntil: "load" });
+    await multiPage.waitForSelector(".check-row", { timeout: 10_000 });
+    check((await multiPage.$$eval(".check-box", (els) => els.length)) === 3, "multi-select renders checkbox rows");
+    check((await multiPage.textContent(".dialog-question")).trim() === "Which toppings?", "multi-select shows only the question, not the option list");
+    await multiPage.$$eval(".check-box", (els) => {
+      for (const index of [0, 2]) {
+        els[index].checked = true;
+        els[index].dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    check((await multiPage.$$eval(".check-box:checked", (els) => els.length)) === 2, "several choices can be selected");
+    await multiPage.screenshot({ path: `${OUT}/app-mobile-multi.png` });
+    await multiPage.close();
+  }
+
   const dialogPage = await ctx.newPage();
   watch(dialogPage);
   await dialogPage.goto(`${BASE}/?mock=1&dialog=confirm`, { waitUntil: "load" });

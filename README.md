@@ -155,6 +155,22 @@ Anything the agent writes can be pulled down from the phone:
   become download links in assistant messages;
 - or hit `/api/file?path=<path>` directly (`&inline=1` to display instead of download).
 
+## Conversation rendering
+
+- **Tool runs collapse.** Consecutive assistant blocks that only think and call tools — with no
+  assistant text between them — render as one expandable line, e.g.
+  `thought 5 times · used 10 tools · 1 failed`. A run opens by itself while a tool is still
+  running (or after a failure), then collapses once the agent settles. Tapping the line toggles
+  it; the choice is remembered for that run.
+- **`ask_user_question`** gets a native sheet: the question header and text (which the extension
+  packs into the dialog title) are shown above the options, and `multiSelect` questions render
+  checkbox rows with an optional custom answer. The sheet submits the `1,3; custom` form the
+  extension parses. Option previews sit behind a `previews` disclosure.
+- **`subagent`** runs get a worker panel instead of the raw `(running...)` placeholder: one row per
+  worker with live status, tool count, tokens and duration; expand a row for its task, recent tools,
+  model, exit code and final output. Async launches show the detached run id, and completion
+  notices arrive as `worker done` custom messages.
+
 ## Configuration
 
 | Variable | Default | Meaning |
