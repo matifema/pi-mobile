@@ -1,0 +1,14 @@
+{
+  "name": "pi-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Phone PWA for a pi coding session over Tailscale",
+  "scripts": {
+    "start": "bun server/index.ts",
+    "dev": "bun --watch server/index.ts",
+    "test": "bun test test/e2e.ts",
+    "fake": "PI_BIN=/home/matifema/.bun/bin/bun PI_BIN_ARGS=test/fake-pi.ts bun server/index.ts"
+  },
+  "engines": { "bun": ">=1.2.0" }
+}

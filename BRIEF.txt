@@ -1,0 +1,16 @@
+Repo: /home/matifema/pi-mobile
+
+Bun: /home/matifema/.bun/bin/bun (v1.4.3). Pi docs: /home/matifema/.pi/agent/install/releases/1.3.0/node_modules/@earendil-works/pi-coding-agent/docs (rpc.md, rpc-commands.md, json.md, rpc-extension-ui.md, message-types.md). Worked example client: .../examples/rpc-extension-ui.ts.
+
+Read /home/matifema/pi-mobile/SPEC.md first. It is FROZEN: endpoint names, field names, SSE envelope, auth, file ownership, design tokens. Do not rename or redesign anything. If the spec is impossible somewhere, implement the closest thing and write NOTES-<agent>.md.
+
+Hard rules:
+- Zero runtime dependencies. No bun add, no npm install, no CDN, no web fonts. Network exists but is irrelevant.
+- Do not touch files outside /home/matifema/pi-mobile (read-only elsewhere), and do not touch files owned by another agent per the ownership table.
+- No git commits, no branch changes, no `git checkout`.
+- Do not edit SPEC.md or package.json.
+- Verify your own work by running it. "It should work" is not a report.
+- Never use readline for pi stdout; split on LF only.
+- Kill every process you spawn (no orphan bun/pi).
+
+Report back: files written, exact commands you ran, what passed/failed, deviations, and anything the next agent must know. Be concise (<=25 lines).
