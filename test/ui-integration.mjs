@@ -213,6 +213,24 @@ for (const [name, viewport] of [
     check(/reviewer/.test(worker?.text || "") && /tok/.test(worker?.text || ""), "worker row shows agent, tokens and duration");
     await mockPage.screenshot({ path: `${OUT}/app-mobile-run.png` });
 
+    check((await mockPage.textContent(".fleet-title")) === "1 subagent working", "fleet card shows active workers");
+    check(Boolean(await mockPage.$(".worker-notice")), "subagent completion renders as a compact notice");
+    await mockPage.click(".fleet-card");
+    await mockPage.waitForSelector(".fleet-row", { timeout: 10_000 });
+    const fleetRows = await mockPage.$$eval(".fleet-row", (els) => els.map((el) => el.textContent));
+    check(fleetRows.length === 3, "fleet sheet lists every worker");
+    check((await mockPage.textContent(".sheet-sub")).includes("1 working"), "fleet sheet counts active workers");
+    await mockPage.$$eval(".fleet-row", (els) => els[0].click());
+    await mockPage.waitForTimeout(300);
+    check((await mockPage.textContent(".sheet-title")).includes("scout · running"), "tapping a worker opens its live detail");
+    check((await mockPage.$$eval(".fleet-facts dt", (els) => els.map((e) => e.textContent))).includes("model"), "worker detail lists model and counters");
+    check((await mockPage.$$eval(".fleet-tool", (els) => els.length)) >= 1, "worker detail lists recent tools");
+    await mockPage.screenshot({ path: `${OUT}/app-mobile-fleet.png` });
+    await mockPage.click(".sheet-actions .btn");
+    await mockPage.waitForTimeout(300);
+    await mockPage.click(".sheet-close");
+    await mockPage.waitForTimeout(300);
+
     const multiPage = await ctx.newPage();
     watch(multiPage);
     await multiPage.goto(`${BASE}/?mock=1&dialog=multi`, { waitUntil: "load" });

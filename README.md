@@ -168,8 +168,16 @@ Anything the agent writes can be pulled down from the phone:
   extension parses. Option previews sit behind a `previews` disclosure.
 - **`subagent`** runs get a worker panel instead of the raw `(running...)` placeholder: one row per
   worker with live status, tool count, tokens and duration; expand a row for its task, recent tools,
-  model, exit code and final output. Async launches show the detached run id, and completion
-  notices arrive as `worker done` custom messages.
+  model, exit code and final output.
+- **Fleet card.** While any worker runs, a card sits above the composer: `2 subagents working` with
+  the agent names. Tapping it opens the fleet sheet (`1 working · 3 total`); tapping a worker opens
+  its live detail (task, model, turns, tools, tokens, recent tools, recent output). Foreground state
+  comes from tool details; async state is parsed from the extension's
+  `PI_SUBAGENT_ASYNC_JSON` widget snapshots, so it updates about once a second. Finished runs stay
+  in the list for 15 minutes.
+- **Completion notices** are compact: agent, status, duration, output line, a `view` button into the
+  worker detail, and the full report behind a disclosure. The synthetic parent-wake prompt
+  (`Inspect subagent updates above…`) is hidden — it is internal, not something you typed.
 
 ## Configuration
 

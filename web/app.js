@@ -14,6 +14,7 @@ const stopBtn = $("stopBtn");
 const attachBtn = $("attachBtn");
 const attachList = $("attachments");
 const queueList = $("queue");
+const fleetEl = $("fleet");
 const paletteEl = $("palette");
 const sheetRoot = $("sheetRoot");
 const toastsEl = $("toasts");
@@ -48,6 +49,9 @@ const S = {
   openTools: new Set(),
   openRuns: new Set(),
   closedRuns: new Set(),
+  fleet: new Map(),
+  fleetTimer: 0,
+  fleetRefreshAt: 0,
   extStatus: new Map(),
   sheet: null,
   sheetGen: 0,
@@ -296,6 +300,7 @@ function applyBootstrap(data) {
   if (previousSession && nextSession && previousSession !== nextSession) {
     S.tools.clear();
     S.openTools.clear();
+    S.fleet.clear();
   }
   S.state = { ...S.state, ...(data.state || {}) };
   if (data.stats) S.stats = data.stats;
@@ -329,6 +334,7 @@ function applyBootstrap(data) {
       )
   );
   S.messages = [...incoming, ...optimistic];
+  hydrateFleet();
   S.live = null;
   S.streaming = Boolean(S.state.isStreaming);
   S.piRunning = true;
@@ -424,6 +430,7 @@ function renderAll() {
   renderHeader();
   renderStatus();
   renderTranscript();
+  renderFleet();
   renderQueue();
   renderAttachments();
   updateSendState();
@@ -519,7 +526,7 @@ function renderTranscript() {
   S.liveRoot = null;
   S.liveBlocks.clear();
 
-  const visible = S.messages.filter((message) => message && message.role !== "system");
+  const visible = S.messages.filter((message) => message && message.role !== "system" && !isSyntheticUserMessage(message));
   const empty = visible.length === 0 && !S.live;
   $("empty").hidden = !empty;
   transcript.classList.toggle("is-empty", empty);
@@ -644,6 +651,12 @@ function appendRunGroup(parent, segment) {
     if (event.key === "Enter" || event.key === " ") remember();
   });
   updateRunGroup(group);
+}
+
+function isSyntheticUserMessage(message) {
+  if (!message || message.role !== "user") return false;
+  // pi-subagents wakes an idle parent with this prompt; it is internal, not typed by the user.
+  return messageText(message).trim().startsWith("Inspect subagent updates above.");
 }
 
 function appendMessage(parent, message) {
@@ -782,6 +795,9 @@ const CUSTOM_LABELS = {
 };
 
 function renderCustomMessage(message) {
+  if (message.customType === "subagent-notify" || String(message.customType || "").startsWith("subagent-completion-")) {
+    return renderSubagentNotice(message);
+  }
   const node = h("div", { class: "notice" });
   node.append(h("span", { class: "notice-tag", text: CUSTOM_LABELS[message.customType] || message.customType || "extension" }));
   const text = messageText(message);
@@ -1138,6 +1154,13 @@ function applyToolResult(message) {
     details: message.details ?? existing.details,
     durationMs: message.durationMs ?? existing.durationMs,
   });
+  if (message.toolName === "subagent") {
+    ingestSubagentDetails(
+      { id: message.toolCallId, name: message.toolName, arguments: toolArgsFor(message.toolCallId) },
+      message.details,
+      message.timestamp
+    );
+  }
   const card = findToolCard(message.toolCallId);
   if (!card) return false;
   paintToolCard(card, card._call, S.tools.get(message.toolCallId));
@@ -1433,6 +1456,9 @@ function onRecord(record, seq) {
         images: images.length ? images : existing.images || [],
         details: record.partialResult?.details ?? existing.details,
       });
+      if (record.toolName === "subagent") {
+        ingestSubagentDetails({ id: record.toolCallId, name: record.toolName, arguments: record.args }, record.partialResult?.details);
+      }
       updateToolCard(record.toolCallId);
       break;
     }
@@ -1447,6 +1473,9 @@ function onRecord(record, seq) {
         details: record.result?.details ?? existing.details,
         durationMs: record.durationMs ?? existing.durationMs,
       });
+      if (record.toolName === "subagent") {
+        ingestSubagentDetails({ id: record.toolCallId, name: record.toolName, arguments: record.args }, record.result?.details);
+      }
       updateToolCard(record.toolCallId);
       break;
     }
@@ -1538,6 +1567,18 @@ function handleExtensionUI(record) {
     renderStatus();
   } else if (record.method === "setTitle") {
     document.title = oneLine(record.title, 120) || "pi mobile";
+  } else if (record.method === "setWidget" && record.widgetKey === "subagent-async" && Array.isArray(record.widgetLines)) {
+    const marker = "PI_SUBAGENT_ASYNC_JSON:";
+    for (const line of record.widgetLines) {
+      const text = String(line || "");
+      const at = text.indexOf(marker);
+      if (at < 0) continue;
+      try {
+        ingestFleetSnapshot(JSON.parse(text.slice(at + marker.length)));
+      } catch {
+        // A truncated/unknown snapshot is not worth a toast; the next one arrives shortly.
+      }
+    }
   }
 }
 
@@ -1640,6 +1681,7 @@ function handleMessageEnd(message) {
     if (!applyToolResult(message)) renderTranscript();
   } else {
     S.messages.push(message);
+    if (message.role === "custom") ingestSubagentMessage(message);
     renderTranscript();
   }
   renderStatus();
@@ -2233,6 +2275,406 @@ function renderQueue() {
   for (const row of rows) queueList.append(row);
 }
 
+// ---------------------------------------------------------------- subagents
+// The pi-subagents extension reports async fleet state through a setWidget line
+// (`PI_SUBAGENT_ASYNC_JSON:`); foreground runs report through tool details. Both feed
+// one local fleet so the dock card and the sheet show every worker, live.
+const FLEET_ACTIVE = new Set(["running", "queued"]);
+const FLEET_RETENTION_MS = 15 * 60 * 1000;
+
+function mapFleetState(status, exitCode) {
+  const raw = String(status || "").toLowerCase();
+  if (["completed", "complete", "done", "success", "succeeded"].includes(raw)) return "done";
+  if (["cancelled", "canceled", "aborted", "interrupted", "stopped"].includes(raw)) return "cancelled";
+  if (["failed", "error", "timeout", "timed_out"].includes(raw)) return "error";
+  if (["running", "queued", "pending", "starting"].includes(raw)) return "running";
+  if (typeof exitCode === "number") return exitCode === 0 ? "done" : "error";
+  return raw ? "running" : "queued";
+}
+
+function isFleetActive(run) {
+  return FLEET_ACTIVE.has(run?.state);
+}
+
+function fleetRuns() {
+  return [...S.fleet.values()];
+}
+
+const FLEET_TERMINAL = new Set(["done", "error", "cancelled"]);
+
+function fleetMerge(key, patch) {
+  if (!key) return;
+  const current = S.fleet.get(key) || {};
+  const next = { ...current, key };
+  for (const [field, value] of Object.entries(patch || {})) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    // A bootstrap re-reads the launch record, which says "running" forever; never regress.
+    if (field === "state" && FLEET_TERMINAL.has(current.state) && !FLEET_TERMINAL.has(value)) continue;
+    next[field] = value;
+  }
+  if (!next.startedAt) next.startedAt = Date.now();
+  S.fleet.set(key, next);
+  scheduleFleetRender();
+}
+
+function ingestSubagentDetails(call, details, finishedAt) {
+  if (!details || typeof details !== "object") return;
+  const args = call?.arguments && typeof call.arguments === "object" ? call.arguments : {};
+  const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+  const taskFor = (index) => {
+    const entry = tasks[index];
+    if (typeof entry === "string") return entry;
+    if (entry && typeof entry.task === "string") return entry.task;
+    return typeof args.task === "string" ? args.task : "";
+  };
+
+  if (details.asyncId) {
+    fleetMerge(`async:${details.asyncId}`, {
+      source: "async",
+      runId: details.asyncId,
+      toolCallId: call?.id,
+      agent: typeof args.agent === "string" ? args.agent : "worker",
+      task: typeof args.task === "string" ? args.task : "",
+      state: "running",
+      startedAt: details.startedAt,
+    });
+  }
+
+  const updates =
+    Array.isArray(details.progress) && details.progress.length
+      ? details.progress
+      : Array.isArray(details.results)
+        ? details.results
+        : [];
+  updates.forEach((item, index) => {
+    if (!item || typeof item !== "object") return;
+    const position = Number.isFinite(Number(item.index)) ? Number(item.index) : index;
+    const progress = item.progress && typeof item.progress === "object" ? item.progress : item;
+    fleetMerge(`fg:${call?.id || "run"}:${position}`, {
+      source: "foreground",
+      toolCallId: call?.id,
+      runId: details.runId,
+      agent: progress.agent || item.agent || "worker",
+      task: taskFor(position) || (item.task && item.task !== "[prompt redacted]" ? item.task : ""),
+      model: item.model || progress.model,
+      thinking: item.thinking || progress.thinking,
+      state: mapFleetState(progress.status, item.exitCode),
+      toolCount: progress.toolCount ?? item.progressSummary?.toolCount ?? 0,
+      turnCount: item.usage?.turns ?? progress.turnCount ?? 0,
+      tokens: progress.tokens ?? item.progressSummary?.tokens ?? item.usage?.total ?? 0,
+      durationMs: progress.durationMs ?? item.progressSummary?.durationMs ?? 0,
+      startedAt: progress.startedAt || item.startedAt,
+      lastActivityAt: progress.lastActivityAt || Date.now(),
+      recentTools: Array.isArray(progress.recentTools) ? progress.recentTools : [],
+      recentOutput: Array.isArray(progress.recentOutput) ? progress.recentOutput : [],
+      finalOutput: item.finalOutput,
+      exitCode: item.exitCode,
+      endedAt: item.exitCode !== undefined ? finishedAt || Date.now() : undefined,
+      startedAt:
+        progress.startedAt ||
+        item.startedAt ||
+        (item.exitCode !== undefined && (progress.durationMs || item.progressSummary?.durationMs)
+          ? (finishedAt || Date.now()) - (progress.durationMs || item.progressSummary?.durationMs)
+          : undefined),
+    });
+  });
+}
+
+function ingestFleetSnapshot(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.runs)) return;
+  for (const run of snapshot.runs) {
+    if (!run || !run.id) continue;
+    const children = Array.isArray(run.children) ? run.children : [];
+    const step = children.find((child) => child && child.kind === "step") || children[0] || {};
+    fleetMerge(`async:${run.id}`, {
+      source: "async",
+      runId: run.id,
+      agent: run.label || step.agent || "worker",
+      model: step.model,
+      thinking: step.thinking,
+      state: mapFleetState(run.state),
+      toolCount: run.activity?.toolCount ?? 0,
+      turnCount: run.activity?.turnCount ?? 0,
+      startedAt: run.startedAt,
+      endedAt: run.endedAt,
+      lastActivityAt: run.activity?.lastActivityAt || run.updatedAt,
+      durationMs: run.endedAt && run.startedAt ? run.endedAt - run.startedAt : undefined,
+    });
+  }
+}
+
+function ingestSubagentMessage(message) {
+  const runs = message?.details?.runs;
+  if (!Array.isArray(runs) || !runs.length) return;
+  const text = messageText(message);
+  const output = (text.match(/^Output:\s*(.+)$/m) || [])[1] || "";
+  for (const run of runs) {
+    if (!run || !run.runId) continue;
+    fleetMerge(`async:${run.runId}`, {
+      source: "async",
+      agent: run.agent,
+      state: mapFleetState(run.status),
+      durationMs: run.durationMs,
+      finalOutput: output,
+      endedAt: Date.now(),
+    });
+  }
+}
+
+function toolArgsFor(toolCallId) {
+  for (const message of S.messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block && block.type === "toolCall" && block.id === toolCallId) return block.arguments || {};
+    }
+  }
+  return {};
+}
+
+function hydrateFleet() {
+  for (const message of S.messages) {
+    if (message.role === "toolResult" && message.toolName === "subagent" && message.details) {
+      ingestSubagentDetails(
+        { id: message.toolCallId, name: "subagent", arguments: toolArgsFor(message.toolCallId) },
+        message.details,
+        message.timestamp
+      );
+    } else if (message.role === "custom") {
+      ingestSubagentMessage(message);
+    }
+  }
+}
+
+function scheduleFleetRender() {
+  if (S.fleetTimer) return;
+  S.fleetTimer = requestAnimationFrame(() => {
+    S.fleetTimer = 0;
+    renderFleet();
+    if (S.sheet?.refresh && Date.now() - S.fleetRefreshAt > 900) {
+      S.fleetRefreshAt = Date.now();
+      S.sheet.refresh();
+    }
+  });
+}
+
+function fleetStateLabel(run) {
+  if (run.state === "done") return "done";
+  if (run.state === "error") return run.exitCode !== undefined ? `exit ${run.exitCode}` : "failed";
+  if (run.state === "cancelled") return "cancelled";
+  return "running";
+}
+
+function fleetMeta(run) {
+  return [
+    run.model ? run.model.replace(/^[^/]+\//, "") : "",
+    run.toolCount ? `${run.toolCount} ${run.toolCount === 1 ? "tool" : "tools"}` : "",
+    run.tokens ? `${formatTokens(run.tokens)} tok` : "",
+    run.durationMs ? formatDuration(run.durationMs) : "",
+    isFleetActive(run) && run.lastActivityAt ? relativeTime(run.lastActivityAt) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function renderFleet() {
+  if (!fleetEl) return;
+  const runs = fleetRuns();
+  const active = runs.filter(isFleetActive);
+  const recent = runs.filter(
+    (run) => !isFleetActive(run) && Date.now() - (run.endedAt || run.lastActivityAt || run.startedAt || 0) < FLEET_RETENTION_MS
+  );
+  const visible = (active.length ? active : recent).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+
+  fleetEl.hidden = visible.length === 0;
+  if (!visible.length) {
+    fleetEl.textContent = "";
+    fleetEl.dataset.signature = "";
+    return;
+  }
+
+  const names = [...new Set(visible.map((run) => run.agent || "worker"))].slice(0, 4).join(", ");
+  const count = active.length || visible.length;
+  const title = active.length
+    ? `${count} subagent${count === 1 ? "" : "s"} working`
+    : `${count} subagent${count === 1 ? "" : "s"} · done`;
+  const signature = `${title}|${names}`;
+  if (fleetEl.dataset.signature === signature && fleetEl.firstElementChild) return;
+  fleetEl.dataset.signature = signature;
+  fleetEl.textContent = "";
+  const button = h(
+    "button",
+    { class: "fleet-card", type: "button", "aria-haspopup": "dialog" },
+    h("span", { class: "fleet-dot", dataset: { state: active.length ? "running" : "done" } }),
+    h("span", { class: "fleet-main" }, h("span", { class: "fleet-title", text: title }), h("span", { class: "fleet-sub", text: names })),
+    h("span", { class: "fleet-chev", text: "›", "aria-hidden": "true" })
+  );
+  button.addEventListener("click", openFleetSheet);
+  fleetEl.append(button);
+}
+
+function openFleetSheet() {
+  const state = openSheet({
+    title: "Subagents",
+    subtitle: "live worker status",
+    body: h("div", { class: "fleet-list" }),
+    actions: [{ label: "Close", class: "btn", onClick: closeSheet }],
+  });
+  state.refresh = () => {
+    if (S.sheet === state) paintFleetList(state);
+  };
+  state.refresh();
+}
+
+function paintFleetList(state) {
+  const runs = fleetRuns().sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  const active = runs.filter(isFleetActive).length;
+  const subtitle = state.sheet.querySelector(".sheet-sub");
+  if (subtitle) subtitle.textContent = runs.length ? `${active} working · ${runs.length} total` : "no workers yet";
+  state.body.textContent = "";
+  if (!runs.length) {
+    state.body.append(h("div", { class: "sheet-note", text: "No subagent runs in this session." }));
+    return;
+  }
+  for (const run of runs) {
+    const row = h(
+      "button",
+      { class: "row fleet-row", type: "button", dataset: { state: run.state } },
+      h("span", { class: "fleet-state-dot", dataset: { state: run.state } }),
+      h(
+        "span",
+        { class: "row-main" },
+        h(
+          "span",
+          { class: "row-title" },
+          h("span", { text: run.agent || "worker" }),
+          h("span", { class: "fleet-state", text: fleetStateLabel(run) })
+        ),
+        h("span", { class: "row-sub", text: fleetMeta(run) || "no activity yet" }),
+        run.task ? h("span", { class: "fleet-task", text: oneLine(run.task, 120) }) : null
+      ),
+      h("span", { class: "row-chev", text: "›", "aria-hidden": "true" })
+    );
+    row.addEventListener("click", () => openFleetDetail(run.key));
+    state.body.append(row);
+  }
+}
+
+function openFleetDetail(key) {
+  const run = S.fleet.get(key);
+  if (!run) {
+    showToast("that worker is no longer tracked", "warning");
+    return;
+  }
+  const state = openSheet({
+    title: `${run.agent || "worker"} · ${fleetStateLabel(run)}`,
+    subtitle: run.task ? oneLine(run.task, 90) : "subagent",
+    body: h("div", { class: "fleet-detail" }),
+    actions: [
+      { label: "Back", class: "btn", onClick: openFleetSheet },
+      { label: "Close", class: "btn btn-primary", onClick: closeSheet },
+    ],
+  });
+  state.refresh = () => {
+    if (S.sheet === state) paintFleetDetail(state, key);
+  };
+  state.refresh();
+}
+
+function paintFleetDetail(state, key) {
+  const run = S.fleet.get(key);
+  state.body.textContent = "";
+  if (!run) {
+    state.body.append(h("div", { class: "sheet-note", text: "This worker is no longer tracked." }));
+    return;
+  }
+  const header = h(
+    "div",
+    { class: "fleet-detail-head" },
+    h("span", { class: "fleet-state-dot", dataset: { state: run.state } }),
+    h("span", { class: "fleet-state", text: fleetStateLabel(run) }),
+    h("span", { class: "fleet-detail-meta", text: fleetMeta(run) })
+  );
+  state.body.append(header);
+
+  if (run.task) state.body.append(h("p", { class: "fleet-detail-task", text: run.task }));
+
+  const facts = [
+    ["agent", run.agent],
+    ["model", run.model],
+    ["thinking", run.thinking],
+    ["run", run.runId || run.toolCallId],
+    ["turns", run.turnCount ? String(run.turnCount) : ""],
+    ["tools", run.toolCount ? String(run.toolCount) : ""],
+    ["tokens", run.tokens ? `${formatTokens(run.tokens)} (${run.tokens})` : ""],
+    ["started", run.startedAt ? relativeTime(run.startedAt) : ""],
+    ["active", run.lastActivityAt && isFleetActive(run) ? relativeTime(run.lastActivityAt) : ""],
+  ].filter(([, value]) => value);
+  if (facts.length) {
+    const grid = h("dl", { class: "fleet-facts" });
+    for (const [label, value] of facts) {
+      grid.append(h("dt", { text: label }), h("dd", { text: String(value) }));
+    }
+    state.body.append(grid);
+  }
+
+  const recent = Array.isArray(run.recentTools) ? run.recentTools.slice(-8) : [];
+  if (recent.length) {
+    state.body.append(h("div", { class: "sheet-section", text: "recent tools" }));
+    const list = h("div", { class: "fleet-tools" });
+    for (const entry of recent) {
+      list.append(
+        h(
+          "div",
+          { class: "fleet-tool" },
+          h("span", { text: entry?.tool || "tool" }),
+          h("span", { class: "fleet-tool-arg", text: oneLine(entry?.args, 100) })
+        )
+      );
+    }
+    state.body.append(list);
+  }
+
+  const output = String(run.finalOutput || (Array.isArray(run.recentOutput) ? run.recentOutput.slice(-12).join("\n") : "")).trim();
+  if (output) {
+    state.body.append(h("div", { class: "sheet-section", text: isFleetActive(run) ? "recent output" : "output" }));
+    state.body.append(h("pre", { class: "fleet-output", text: output }));
+  }
+
+  if (isFleetActive(run)) {
+    state.body.append(h("div", { class: "sheet-note", text: "This card updates while the worker runs." }));
+  }
+}
+
+function renderSubagentNotice(message) {
+  const runs = Array.isArray(message.details?.runs) ? message.details.runs : [];
+  const text = messageText(message).trim();
+  const output = (text.match(/^Output:\s*(.+)$/m) || [])[1] || "";
+  const headline = output || (text.match(/^Background task completed:.*$/m) || [])[0] || oneLine(text, 150);
+  const meta = runs.map((run) => [run.agent, run.status, formatDuration(run.durationMs)].filter(Boolean).join(" · ")).join(" / ");
+
+  const node = h("div", { class: "notice worker-notice" });
+  const head = h(
+    "div",
+    { class: "worker-notice-head" },
+    h("span", { class: "notice-tag", text: CUSTOM_LABELS[message.customType] || "worker" }),
+    meta ? h("span", { class: "worker-notice-meta", text: meta }) : null
+  );
+  if (runs.length) {
+    const view = h("button", { class: "notice-view", type: "button" }, "view");
+    view.addEventListener("click", () => openFleetDetail(`async:${runs[0].runId}`));
+    head.append(view);
+  }
+  node.append(head);
+  if (headline) node.append(h("div", { class: "worker-notice-line", text: oneLine(headline, 180) }));
+  if (text) {
+    const more = h("details", { class: "notice-details" });
+    more.append(h("summary", { text: "full report" }), h("div", { class: "prose", html: renderMarkdown(text) }));
+    node.append(more);
+  }
+  return node;
+}
+
 // ---------------------------------------------------------------- clipboard
 async function copyText(text) {
   const value = String(text ?? "");
@@ -2581,6 +3023,7 @@ function openSessionsSheet() {
             S.streaming = false;
             S.tools.clear();
             S.openTools.clear();
+            S.fleet.clear();
             renderAll();
             await refreshBootstrap({ quiet: true });
             showToast("session switched", "success");
@@ -2611,6 +3054,7 @@ async function createNewSession() {
     S.streaming = false;
     S.tools.clear();
     S.openTools.clear();
+    S.fleet.clear();
     renderAll();
     await refreshBootstrap({ quiet: true });
     showToast("new session", "success");
@@ -3269,6 +3713,51 @@ function initMock() {
       timestamp: now - 60000,
     },
   ];
+
+  S.fleet.set("async:9f2c4a1b-demo", {
+    key: "async:9f2c4a1b-demo",
+    source: "async",
+    runId: "9f2c4a1b-demo",
+    agent: "scout",
+    task: "Scan the repository for timer leaks and report the three riskiest call sites.",
+    model: "deepseek/deepseek-flash",
+    thinking: "low",
+    state: "running",
+    toolCount: 3,
+    turnCount: 2,
+    tokens: 1240,
+    startedAt: now - 42000,
+    lastActivityAt: now - 3000,
+    recentTools: [
+      { tool: "grep", args: "setTimeout(" },
+      { tool: "read", args: "src/watch.ts" },
+      { tool: "bash", args: "rg -n 'clearTimeout' src/" },
+    ],
+    recentOutput: ["src/watch.ts:41  setTimeout(flush, debounce)"],
+  });
+  S.fleet.set("async:4b1e77c2-demo", {
+    key: "async:4b1e77c2-demo",
+    source: "async",
+    runId: "4b1e77c2-demo",
+    agent: "researcher",
+    task: "Compare the two retry strategies and recommend one.",
+    model: "deepseek/deepseek-chat",
+    state: "done",
+    toolCount: 5,
+    tokens: 3120,
+    startedAt: now - 180000,
+    endedAt: now - 120000,
+    durationMs: 60000,
+    finalOutput: "Recommendation: cap retries at 3 and reuse the existing backoff helper.",
+  });
+  S.messages.push({
+    role: "custom",
+    customType: "subagent-notify",
+    content:
+      "Background task completed: **researcher**\n\nresearcher:\nCompared both retry strategies.\n\nOutput: cap retries at 3\n\nChanged files: none\n",
+    details: { runs: [{ agent: "researcher", status: "completed", runId: "4b1e77c2-demo", durationMs: 60000 }] },
+    timestamp: now - 119000,
+  });
 
   S.live = {
     role: "assistant",
