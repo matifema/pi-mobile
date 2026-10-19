@@ -1,5 +1,5 @@
 // pi mobile service worker — cache-first static shell, network-only API.
-const CACHE = "pi-mobile-v3";
+const CACHE = "pi-mobile-v4";
 const SHELL = [
   "./",
   "./index.html",
