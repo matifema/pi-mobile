@@ -1,0 +1,405 @@
+import { existsSync, statSync } from "node:fs";
+import { Auth } from "./auth";
+import { RpcError } from "./rpc";
+import { PiSupervisor, resolveSupervisorConfig } from "./session";
+import { listSessions } from "./sessions";
+import { defaultWebRoot, serveStatic } from "./static";
+import packageJson from "../package.json" with { type: "json" };
+
+const VERSION = packageJson.version;
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_BODY_BYTES = 20 * 1024 * 1024;
+// Bun's idleTimeout (max 255 s) tears down a request whose response has not started yet, which
+// killed `/api/bash` before pi answered. 0 disables it (verified on Bun 1.4.3), keeping SPEC's
+// 10-minute bash request alive; SSE already relies on long-lived responses and its own heartbeat.
+const SERVER_IDLE_TIMEOUT = 0;
+const BASH_TIMEOUT = 600_000;
+// A full LLM summarisation is not a 30 s RPC; give it minutes and report `pending` if it still runs.
+const COMPACT_TIMEOUT = 300_000;
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers },
+  });
+}
+
+function fail(message: string, status: number): Response {
+  return json({ error: message }, status);
+}
+
+function assertObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new HttpError(400, "expected a JSON object");
+  }
+  return value as Record<string, unknown>;
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown>> {
+  const declared = req.headers.get("content-length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > MAX_BODY_BYTES) throw new HttpError(413, "payload too large");
+  }
+  // Measure while streaming: a chunked request has no Content-Length to trust.
+  const bytes = await readBody(req);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new HttpError(400, "invalid JSON body");
+  }
+  return assertObject(parsed);
+}
+
+async function readBody(req: Request): Promise<Uint8Array> {
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let tooLarge = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      // Drain instead of cancelling so the client receives the 413 rather than a reset socket.
+      if (total > MAX_BODY_BYTES) tooLarge = true;
+      if (!tooLarge) chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (tooLarge) throw new HttpError(413, "payload too large");
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function requiredString(body: Record<string, unknown>, key: string): string {
+  const value = body[key];
+  if (typeof value !== "string" || value.length === 0) throw new HttpError(400, `${key} is required`);
+  return value;
+}
+
+interface NormalizedImage {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+function normalizeImages(raw: unknown): NormalizedImage[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new HttpError(400, "images must be an array");
+  const images: NormalizedImage[] = [];
+  let totalBytes = 0;
+  for (const item of raw) {
+    const entry = assertObject(item);
+    let data = entry.data;
+    if (typeof data !== "string" || data.length === 0) throw new HttpError(400, "image data is required");
+    let mimeType = typeof entry.mimeType === "string" ? entry.mimeType : "";
+    if (data.startsWith("data:")) {
+      const comma = data.indexOf(",");
+      const meta = comma >= 0 ? data.slice(5, comma) : "";
+      const semicolon = meta.indexOf(";");
+      if (!mimeType && semicolon >= 0) mimeType = meta.slice(0, semicolon);
+      if (comma < 0 || !meta.includes("base64")) throw new HttpError(400, "image data URL must be base64");
+      data = data.slice(comma + 1);
+    }
+    if (!mimeType) mimeType = "image/png";
+    const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    totalBytes += Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+    if (totalBytes > MAX_IMAGE_BYTES) throw new HttpError(413, "image payload exceeds 12 MB");
+    images.push({ type: "image", data, mimeType });
+  }
+  return images;
+}
+
+const config = resolveSupervisorConfig();
+const auth = new Auth();
+const supervisor = new PiSupervisor(config);
+supervisor.start();
+
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: Number(process.env.PORT || 8787),
+  idleTimeout: SERVER_IDLE_TIMEOUT,
+  async fetch(req) {
+    try {
+      const url = new URL(req.url);
+      const path = url.pathname;
+
+      if (path === "/healthz" && req.method === "GET") {
+        return json({ ok: true, version: VERSION, piRunning: supervisor.piRunning });
+      }
+
+      if (path === "/api/login") {
+        if (req.method === "POST") {
+          const body = await readJson(req);
+          if (!auth.isToken(body.token)) return fail("bad token", 401);
+          return json({ ok: true }, 200, { "set-cookie": auth.cookieHeader(req) });
+        }
+        if (req.method === "GET") {
+          if (!auth.isToken(url.searchParams.get("token"))) return fail("bad token", 401);
+          return new Response(null, {
+            status: 302,
+            headers: { location: "/", "set-cookie": auth.cookieHeader(req) },
+          });
+        }
+        return fail("method not allowed", 405);
+      }
+
+      if (path.startsWith("/api/")) {
+        if (!auth.isAuthenticated(req)) return fail("unauthorized", 401);
+      }
+
+      if (path === "/api/bootstrap" && req.method === "GET") {
+        const payload = await supervisor.bootstrap();
+        return json({ ok: true, ...payload, version: VERSION });
+      }
+
+      if (path === "/api/events" && req.method === "GET") {
+        return eventStream(req);
+      }
+
+      if (path === "/api/prompt" && req.method === "POST") {
+        const body = await readJson(req);
+        const message = requiredString(body, "message");
+        const images = normalizeImages(body.images);
+        let behavior: "steer" | "followUp" | undefined;
+        if (body.behavior !== undefined && body.behavior !== null) {
+          if (body.behavior !== "steer" && body.behavior !== "followUp") {
+            throw new HttpError(400, "behavior must be steer or followUp");
+          }
+          behavior = body.behavior;
+        }
+        const streaming = supervisor.isStreaming;
+        const passthrough = supervisor.isExtensionCommand(message);
+        if (streaming && !behavior && !passthrough) return fail("streaming", 409);
+        // pi rejects streamingBehavior on slash commands; extension commands must pass through.
+        const effective = streaming && !message.startsWith("/") ? behavior : undefined;
+        const data = await supervisor.prompt(message, images.length ? images : undefined, effective);
+        return json({
+          ok: true,
+          disposition: data.disposition ?? (effective ? "queued" : "started"),
+        });
+      }
+
+      if (path === "/api/abort" && req.method === "POST") {
+        await supervisor.request("abort", {});
+        return json({ ok: true });
+      }
+
+      if (path === "/api/dialog" && req.method === "POST") {
+        const body = await readJson(req);
+        const id = requiredString(body, "id");
+        const response: { value?: unknown; confirmed?: boolean; cancelled?: boolean } = {};
+        if (body.cancelled !== undefined) response.cancelled = Boolean(body.cancelled);
+        if (body.confirmed !== undefined) response.confirmed = Boolean(body.confirmed);
+        if (body.value !== undefined) response.value = body.value;
+        if (response.cancelled === undefined && response.confirmed === undefined && response.value === undefined) {
+          throw new HttpError(400, "value, confirmed or cancelled is required");
+        }
+        const found = await supervisor.respondDialog(id, response);
+        if (!found) return fail("unknown dialog", 400);
+        return json({ ok: true });
+      }
+
+      if (path === "/api/model" && req.method === "POST") {
+        const body = await readJson(req);
+        const provider = requiredString(body, "provider");
+        const modelId = requiredString(body, "modelId");
+        const model = await supervisor.request("set_model", { provider, modelId });
+        return json({ ok: true, model });
+      }
+
+      if (path === "/api/thinking" && req.method === "POST") {
+        const body = await readJson(req);
+        const level = requiredString(body, "level");
+        await supervisor.request("set_thinking_level", { level });
+        return json({ ok: true, level });
+      }
+
+      if (path === "/api/compact" && req.method === "POST") {
+        const body = await readJson(req);
+        const instructions =
+          typeof body.instructions === "string"
+            ? body.instructions
+            : typeof body.customInstructions === "string"
+              ? body.customInstructions
+              : undefined;
+        try {
+          const data = await supervisor.request(
+            "compact",
+            instructions ? { customInstructions: instructions } : {},
+            COMPACT_TIMEOUT,
+          );
+          return json({ ok: true, ...(data as Record<string, unknown>) });
+        } catch (error) {
+          // pi keeps compacting after our bound; the compaction_end event will finish the story.
+          if (error instanceof RpcError && /timed out/i.test(error.message)) {
+            return json({ ok: true, pending: true });
+          }
+          throw error;
+        }
+      }
+
+      if (path === "/api/new-session" && req.method === "POST") {
+        const body = await readJson(req);
+        const data = (await supervisor.request("new_session", {})) as Record<string, unknown>;
+        const cancelled = data?.cancelled === true;
+        if (!cancelled && typeof body.name === "string" && body.name.trim()) {
+          await supervisor.request("set_session_name", { name: body.name.trim() });
+        }
+        return json({ ok: true, cancelled });
+      }
+
+      if (path === "/api/switch-session" && req.method === "POST") {
+        const body = await readJson(req);
+        const sessionPath = requiredString(body, "path");
+        const data = await supervisor.request("switch_session", { sessionPath });
+        return json({ ok: true, ...(data as Record<string, unknown>) });
+      }
+
+      if (path === "/api/workspace" && req.method === "POST") {
+        const body = await readJson(req);
+        const cwd = requiredString(body, "cwd");
+        if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new HttpError(400, "cwd is not a directory");
+        await supervisor.setWorkspace(cwd);
+        return json({ ok: true, cwd });
+      }
+
+      if (path === "/api/bash" && req.method === "POST") {
+        const body = await readJson(req);
+        const command = requiredString(body, "command");
+        const data = (await supervisor.request("bash", { command }, BASH_TIMEOUT)) as Record<string, unknown>;
+        return json({ ok: true, ...data });
+      }
+
+      if (path === "/api/sessions" && req.method === "GET") {
+        const sessions = await listSessions(supervisor.sessionDir);
+        return json({ ok: true, cwd: supervisor.workspace, sessions });
+      }
+
+      if (path.startsWith("/api/")) return fail("not found", 404);
+
+      const staticResponse = await serveStatic(req, url, defaultWebRoot());
+      if (staticResponse) return staticResponse;
+      return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(error.message, error.status);
+      if (error instanceof RpcError) return fail(error.message, 400);
+      console.error("[server] unhandled error", error);
+      return fail(error instanceof Error ? error.message : "internal error", 500);
+    }
+  },
+});
+
+function eventStream(req: Request): Response {
+  const raw = req.headers.get("last-event-id");
+  const parsed = raw === null ? null : Number.parseInt(raw, 10);
+  const lastEventId = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+  const { backlog, client, resync } = supervisor.hub.open(lastEventId);
+  const encoder = new TextEncoder();
+  const hub = supervisor.hub;
+  let finished = false;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    if (heartbeat) clearInterval(heartbeat);
+    hub.close(client);
+    try {
+      controllerRef?.close();
+    } catch {
+      // already closed
+    }
+  };
+
+  const write = (chunk: string): boolean => {
+    if (finished || !controllerRef) return false;
+    try {
+      controllerRef.enqueue(encoder.encode(chunk));
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
+  };
+
+  const send = (envelope: { seq: number; at: number; type: string }): boolean =>
+    write(`id: ${envelope.seq}\nevent: pi\ndata: ${JSON.stringify(envelope)}\n\n`);
+
+  // `pull` only runs while the stream queue is below its high-water mark, so a phone that
+  // stops reading stops the pump; envelopes then accumulate in the capped EventClient queue,
+  // which drops the oldest and closes the stream instead of buffering without bound.
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef = controller;
+      heartbeat = setInterval(() => {
+        write(": ping\n\n");
+      }, 25_000);
+      if (!write("retry: 3000\n\n")) return;
+      for (const envelope of backlog) if (!send(envelope)) return;
+      if (resync) send(hub.resyncEnvelope());
+    },
+    async pull() {
+      if (finished) return;
+      const envelope = await client.next();
+      if (!envelope) {
+        cleanup();
+        return;
+      }
+      send(envelope);
+    },
+    cancel() {
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+const loginUrl = `http://127.0.0.1:${server.port}/api/login?token=${auth.token}`;
+console.log(`pi-mobile ${VERSION} listening on 127.0.0.1:${server.port}`);
+console.log(`workspace: ${supervisor.workspace}`);
+console.log(`sessions:  ${supervisor.sessionDir}`);
+console.log(`login:     ${loginUrl}`);
+
+let shuttingDown = false;
+async function shutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log("shutting down...");
+  try {
+    await supervisor.shutdown();
+  } finally {
+    server.stop(true);
+    process.exit(0);
+  }
+}
+
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());

@@ -1,0 +1,629 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { CLIENT_QUEUE_LIMIT, EventClient, EventHub } from "../server/rpc";
+import { PiSupervisor } from "../server/session";
+
+const REPO = resolve(import.meta.dir, "..");
+const BUN = process.execPath;
+const PORT = 8790;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+interface Envelope {
+  seq: number;
+  at: number;
+  type: string;
+  [key: string]: any;
+}
+
+class SseClient {
+  events: Envelope[] = [];
+  private cursor = 0;
+  private waiters: Array<() => void> = [];
+  private reader: ReadableStreamDefaultReader<Uint8Array>;
+  private closed = false;
+  error: unknown = null;
+
+  constructor(response: Response) {
+    this.reader = response.body!.getReader();
+    void this.pump();
+  }
+
+  private async pump(): Promise<void> {
+    const decoder = new TextDecoder();
+    let buffered = "";
+    try {
+      for (;;) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        buffered += decoder.decode(value, { stream: true });
+        for (;;) {
+          const index = buffered.indexOf("\n\n");
+          if (index < 0) break;
+          const block = buffered.slice(0, index);
+          buffered = buffered.slice(index + 2);
+          let data = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data: ")) data += line.slice(6);
+          }
+          if (data) {
+            try {
+              this.events.push(JSON.parse(data));
+            } catch {
+              // ignore malformed frame
+            }
+          }
+          this.notify();
+        }
+      }
+    } catch (error) {
+      this.error = error;
+    } finally {
+      this.closed = true;
+      this.notify();
+    }
+  }
+
+  private notify(): void {
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  private async changed(): Promise<void> {
+    await new Promise<void>((wake) => this.waiters.push(wake));
+  }
+
+  async waitFor(predicate: (event: Envelope) => boolean, timeoutMs = 10_000): Promise<Envelope> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      for (let index = this.cursor; index < this.events.length; index += 1) {
+        if (predicate(this.events[index])) {
+          this.cursor = index + 1;
+          return this.events[index];
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`SSE timeout; last events: ${this.summary()}`);
+      await Promise.race([
+        this.changed(),
+        new Promise<void>((wake) => setTimeout(wake, Math.min(remaining, 250))),
+      ]);
+      if (this.closed && this.cursor >= this.events.length) {
+        throw new Error(`SSE closed; events: ${this.summary()}`);
+      }
+    }
+  }
+
+  async take(count: number, timeoutMs = 5000): Promise<Envelope[]> {
+    const taken: Envelope[] = [];
+    while (taken.length < count) {
+      const next = await this.waitFor(() => true, timeoutMs);
+      taken.push(next);
+    }
+    return taken;
+  }
+
+  async takeNonComment(timeoutMs = 5000): Promise<Envelope> {
+    return this.waitFor(() => true, timeoutMs);
+  }
+
+  summary(): string {
+    return this.events.map((event) => `${event.seq}:${event.type}`).join(", ").slice(-600);
+  }
+
+  close(): void {
+    void this.reader.cancel().catch(() => {});
+  }
+}
+
+let workDir: string;
+let webDir: string;
+let server: ReturnType<typeof Bun.spawn> | null = null;
+let serverLogs = "";
+let cookie = "";
+let token = "";
+let sse: SseClient;
+let firstBootstrap: any;
+
+/** POST a chunked body (no Content-Length), so the server must measure bytes as it reads. */
+function chunkedPost(path: string, body: string, fillerBytes = 0): Promise<Response> {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(body));
+      const filler = new Uint8Array(1024 * 1024).fill(0x78);
+      for (let sent = 0; sent < fillerBytes; sent += filler.byteLength) controller.enqueue(filler);
+      controller.close();
+    },
+  });
+  return fetch(`${BASE}${path}`, {
+    method: "POST",
+    body: stream,
+    duplex: "half",
+    headers: authHeaders({ "content-type": "application/json" }),
+  } as RequestInit & { duplex: "half" });
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return { cookie, ...extra };
+}
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(`${BASE}${path}`, {
+    ...init,
+    headers: authHeaders({ "content-type": "application/json", ...(init.headers as Record<string, string>) }),
+  });
+}
+
+async function waitForHealth(timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${BASE}/healthz`);
+      if (response.ok) return;
+    } catch {
+      // not up yet
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`server did not start: ${serverLogs}`);
+}
+
+async function collectLogs(): Promise<void> {
+  const proc = server;
+  if (!proc) return;
+  const read = async (stream: ReadableStream<Uint8Array>) => {
+    const decoder = new TextDecoder();
+    try {
+      for await (const chunk of stream) serverLogs += decoder.decode(chunk, { stream: true });
+    } catch {
+      // ignore
+    }
+  };
+  void read(proc.stdout as ReadableStream<Uint8Array>);
+  void read(proc.stderr as ReadableStream<Uint8Array>);
+}
+
+beforeAll(async () => {
+  workDir = mkdtempSync(join(tmpdir(), "pi-mobile-test-"));
+  webDir = join(workDir, "web");
+  mkdirSync(webDir, { recursive: true });
+  writeFileSync(join(webDir, "index.html"), "<!doctype html><html><body>pi mobile test shell</body></html>");
+  writeFileSync(join(webDir, "sw.js"), "self.addEventListener('fetch', () => {});\n");
+
+  server = Bun.spawn([BUN, "server/index.ts"], {
+    cwd: REPO,
+    env: {
+      ...process.env,
+      HOME: workDir,
+      PI_MOBILE_HOME: workDir,
+      PI_MOBILE_CWD: workDir,
+      PI_MOBILE_WEB_DIR: webDir,
+      PI_MOBILE_NAME: "mobile",
+      PI_BIN: BUN,
+      PI_BIN_ARGS: "test/fake-pi.ts",
+      FAKE_PI_BOOTSTRAP_EVENT: "1",
+      FAKE_PI_CANCEL_NEW_SESSION: "1",
+      PORT: String(PORT),
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  void collectLogs();
+  await waitForHealth();
+  token = readFileSync(join(workDir, ".pi-mobile", "token"), "utf8").trim();
+});
+
+afterAll(async () => {
+  sse?.close();
+  const proc = server;
+  server = null;
+  if (proc) {
+    proc.kill("SIGTERM");
+    const exited = await Promise.race([
+      proc.exited.then(() => true),
+      Bun.sleep(5000).then(() => false),
+    ]);
+    if (!exited) proc.kill("SIGKILL");
+  }
+  if (workDir) rmSync(workDir, { recursive: true, force: true });
+});
+
+describe("acceptance #1", () => {
+  test("login rejects a wrong token and sets an HMAC cookie", async () => {
+    const bad = await fetch(`${BASE}/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: "nope" }),
+    });
+    expect(bad.status).toBe(401);
+
+    const good = await fetch(`${BASE}/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    expect(good.status).toBe(200);
+    const setCookie = good.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("pm_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Strict");
+
+    const rawToken = setCookie.match(/pm_session=([^;]+)/)?.[1];
+    expect(rawToken).toBeTruthy();
+    expect(rawToken).not.toBe(token);
+    cookie = `pm_session=${rawToken}`;
+
+    const redirect = await fetch(`${BASE}/api/login?token=${token}`, { redirect: "manual" });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe("/");
+    expect(redirect.headers.get("set-cookie")).toContain("pm_session=");
+
+    const badRedirect = await fetch(`${BASE}/api/login?token=wrong`, { redirect: "manual" });
+    expect(badRedirect.status).toBe(401);
+
+    const health = await fetch(`${BASE}/healthz`);
+    expect(health.status).toBe(200);
+    const healthBody = await health.json();
+    expect(healthBody.ok).toBe(true);
+    expect(typeof healthBody.piRunning).toBe("boolean");
+  }, 15_000);
+
+  test("bootstrap returns state, models, skills and stats", async () => {
+    const response = await api("/api/bootstrap");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    firstBootstrap = body;
+    expect(body.ok).toBe(true);
+    expect(body.state.model.id).toBe("fake-model");
+    expect(body.state.thinkingLevel).toBe("medium");
+    expect(body.models.length).toBeGreaterThanOrEqual(2);
+    expect(body.commands.map((command: any) => command.name)).toContain("skill:pptx");
+    expect(body.commands.map((command: any) => command.source)).toContain("extension");
+    expect(body.thinkingLevels).toContain("medium");
+    expect(body.workspace).toBe(workDir);
+    expect(body.version).toBe("1.0.0");
+    expect(body.lastSeq).toBeGreaterThan(0);
+    expect(body.stats.contextUsage.contextWindow).toBe(64000);
+  }, 20_000);
+
+  test("bootstrap snapshots lastSeq before its reads", async () => {
+    // fake pi emits `bootstrap-race` while answering the first get_messages.
+    const response = await fetch(`${BASE}/api/events`, { headers: authHeaders() });
+    const client = new SseClient(response);
+    const race = await client.waitFor(
+      (event) => event.type === "log" && event.message === "bootstrap-race",
+      10_000,
+    );
+    client.close();
+    expect(firstBootstrap).toBeTruthy();
+    expect(firstBootstrap.lastSeq).toBeLessThan(race.seq);
+  }, 15_000);
+
+  test("prompt streams deltas and settles over SSE", async () => {
+    const response = await fetch(`${BASE}/api/events`, { headers: authHeaders() });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    sse = new SseClient(response);
+
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "hello" }),
+    });
+    expect(prompt.status).toBe(200);
+    expect((await prompt.json()).disposition).toBe("started");
+
+    const settled = await sse.waitFor((event) => event.type === "agent_settled");
+    expect(settled.aborted).toBe(false);
+
+    const window = sse.events;
+    const types = new Set(window.map((event) => event.type));
+    expect(types.has("message_start")).toBe(true);
+    expect(types.has("message_update")).toBe(true);
+    expect(types.has("message_end")).toBe(true);
+    expect(types.has("turn_end")).toBe(true);
+    expect(types.has("agent_end")).toBe(true);
+
+    const deltas = window
+      .filter((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta")
+      .map((event) => event.assistantMessageEvent.delta);
+    expect(deltas.join("")).toBe("echo: hello");
+
+    const userMessage = window.find(
+      (event) => event.type === "message_start" && event.message?.role === "user",
+    );
+    expect(userMessage?.message.content).toBe("hello");
+  }, 20_000);
+
+  test("image prompt keeps base64 intact end to end", async () => {
+    const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const start = sse.events.length;
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({
+        message: "what is this?",
+        images: [{ data: base64, mimeType: "image/png" }],
+      }),
+    });
+    expect(prompt.status).toBe(200);
+    await sse.waitFor((event) => event.type === "agent_settled");
+
+    const userEvent = sse.events
+      .slice(start)
+      .find((event) => event.type === "message_start" && event.message?.role === "user");
+    expect(userEvent).toBeTruthy();
+    const image = userEvent!.message.content.find((block: any) => block.type === "image");
+    expect(image.data).toBe(base64);
+    expect(image.mimeType).toBe("image/png");
+  }, 20_000);
+
+  test("/skill: commands pass through unchanged", async () => {
+    const start = sse.events.length;
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "/skill:pptx deck" }),
+    });
+    expect(prompt.status).toBe(200);
+    await sse.waitFor((event) => event.type === "agent_settled");
+
+    const userEvent = sse.events
+      .slice(start)
+      .find((event) => event.type === "message_start" && event.message?.role === "user");
+    expect(userEvent!.message.content).toBe("/skill:pptx deck");
+    const text = sse.events
+      .slice(start)
+      .filter((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta")
+      .map((event) => event.assistantMessageEvent.delta)
+      .join("");
+    expect(text).toContain("expanded /skill:pptx deck");
+  }, 20_000);
+
+  test("streaming prompt is 409 unless steered", async () => {
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "__slow__" }),
+    });
+    expect(prompt.status).toBe(200);
+    await sse.waitFor(
+      (event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta",
+    );
+
+    const conflict = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "while streaming" }),
+    });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()).error).toBe("streaming");
+
+    const steer = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "steer me", behavior: "steer" }),
+    });
+    expect(steer.status).toBe(200);
+    expect((await steer.json()).disposition).toBe("queued");
+    const queueEvent = await sse.waitFor((event) => event.type === "queue_update");
+    expect(queueEvent.steering).toContain("steer me");
+    await sse.waitFor((event) => event.type === "agent_settled");
+  }, 20_000);
+
+  test("dialog roundtrip via /api/dialog", async () => {
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "__ask__" }),
+    });
+    expect(prompt.status).toBe(200);
+    const dialog = await sse.waitFor((event) => event.type === "dialog");
+    expect(dialog.request.method).toBe("confirm");
+
+    const bootstrap = await api("/api/bootstrap");
+    const bootstrapBody = await bootstrap.json();
+    expect(bootstrapBody.dialogs.some((entry: any) => entry.id === dialog.request.id)).toBe(true);
+
+    const response = await api("/api/dialog", {
+      method: "POST",
+      body: JSON.stringify({ id: dialog.request.id, confirmed: true }),
+    });
+    expect(response.status).toBe(200);
+    const resolved = await sse.waitFor((event) => event.type === "dialog_resolved");
+    expect(resolved.id).toBe(dialog.request.id);
+    await sse.waitFor((event) => event.type === "agent_settled");
+
+    const text = sse.events
+      .filter((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta")
+      .map((event) => event.assistantMessageEvent.delta)
+      .join("");
+    expect(text.endsWith("confirmed")).toBe(true);
+  }, 20_000);
+
+  test("abort stops the stream and settles aborted", async () => {
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "__slow__" }),
+    });
+    expect(prompt.status).toBe(200);
+    await sse.waitFor(
+      (event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta",
+    );
+    const abort = await api("/api/abort", { method: "POST", body: "{}" });
+    expect(abort.status).toBe(200);
+    const settled = await sse.waitFor((event) => event.type === "agent_settled");
+    expect(settled.aborted).toBe(true);
+  }, 20_000);
+
+  test("SSE resumes with Last-Event-ID and resyncs when too old", async () => {
+    const last = sse.events[sse.events.length - 1];
+    const resume = await fetch(`${BASE}/api/events`, {
+      headers: authHeaders({ "last-event-id": String(last.seq - 2) }),
+    });
+    const resumed = new SseClient(resume);
+    const first = await resumed.takeNonComment();
+    expect(first.seq).toBe(last.seq - 1);
+    const second = await resumed.takeNonComment();
+    expect(second.seq).toBe(last.seq);
+    resumed.close();
+
+    const stale = await fetch(`${BASE}/api/events`, {
+      headers: authHeaders({ "last-event-id": "-1" }),
+    });
+    const staleClient = new SseClient(stale);
+    const resync = await staleClient.takeNonComment();
+    expect(resync.type).toBe("resync");
+    staleClient.close();
+  }, 15_000);
+
+  test("sessions list exposes the fake session", async () => {
+    const response = await api("/api/sessions");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.ok).toBe(true);
+    expect(body.cwd).toBe(workDir);
+    expect(body.sessions.length).toBeGreaterThanOrEqual(1);
+    expect(body.sessions[0].path.startsWith(join(workDir, ".pi-mobile", "sessions"))).toBe(true);
+    expect(body.sessions[0].name).toBe("mobile");
+    expect(typeof body.sessions[0].mtime).toBe("number");
+    expect(body.sessions[0].size).toBeGreaterThan(0);
+  }, 15_000);
+
+  test("static shell and service worker are served", async () => {
+    const index = await fetch(`${BASE}/`);
+    expect(index.status).toBe(200);
+    expect(index.headers.get("content-type")).toContain("text/html");
+    expect(await index.text()).toContain("pi mobile test shell");
+
+    const sw = await fetch(`${BASE}/sw.js`);
+    expect(sw.status).toBe(200);
+    expect(sw.headers.get("content-type")).toContain("javascript");
+    expect(sw.headers.get("cache-control")).toBe("no-store");
+
+    const missing = await fetch(`${BASE}/api/nope`, { headers: authHeaders() });
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).error).toBe("not found");
+
+    const unauthenticated = await fetch(`${BASE}/api/bootstrap`);
+    expect(unauthenticated.status).toBe(401);
+  }, 15_000);
+
+  test("a malformed session cookie is 401, not 500", async () => {
+    const malformed = await fetch(`${BASE}/api/bootstrap`, {
+      headers: { cookie: "pm_session=%" },
+    });
+    expect(malformed.status).toBe(401);
+    expect((await malformed.json()).error).toBe("unauthorized");
+  }, 10_000);
+
+  test("chunked request bodies are measured and capped", async () => {
+    const small = await chunkedPost("/api/thinking", JSON.stringify({ level: "medium" }));
+    expect(small.status).toBe(200);
+
+    const oversized = await chunkedPost(
+      "/api/thinking",
+      JSON.stringify({ level: "medium" }),
+      21 * 1024 * 1024,
+    );
+    expect(oversized.status).toBe(413);
+    expect((await oversized.json()).error).toBe("payload too large");
+  }, 60_000);
+
+  test("a timed-out dialog is dropped and resolved", async () => {
+    const prompt = await api("/api/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message: "__ask_timeout__" }),
+    });
+    expect(prompt.status).toBe(200);
+    const dialog = await sse.waitFor(
+      (event) => event.type === "dialog" && String(event.request?.id).startsWith("dialog-timeout-"),
+      10_000,
+    );
+    const resolved = await sse.waitFor(
+      (event) => event.type === "dialog_resolved" && event.id === dialog.request.id,
+      10_000,
+    );
+    expect(resolved.id).toBe(dialog.request.id);
+
+    const bootstrap = await api("/api/bootstrap");
+    const body = await bootstrap.json();
+    expect(body.dialogs.some((entry: any) => entry.id === dialog.request.id)).toBe(false);
+
+    const answer = await api("/api/dialog", {
+      method: "POST",
+      body: JSON.stringify({ id: dialog.request.id, confirmed: true }),
+    });
+    expect(answer.status).toBe(400);
+    await sse.waitFor((event) => event.type === "agent_settled", 10_000);
+  }, 20_000);
+
+  test("a large transcript is named from its head", async () => {
+    const listed = await (await api("/api/sessions")).json();
+    const sessionDir = dirname(listed.sessions[0].path);
+    const bigPath = join(sessionDir, "big-session.jsonl");
+    const header = { type: "session", version: 3, id: "big", timestamp: new Date().toISOString(), cwd: workDir };
+    const head = { type: "session_info", id: "e1", parentId: null, timestamp: new Date().toISOString(), name: "head-name" };
+    const tail = { type: "session_info", id: "e2", parentId: null, timestamp: new Date().toISOString(), name: "tail-name" };
+    const filler = `${JSON.stringify({ type: "message", id: "pad", message: { role: "user", content: "pad ".repeat(600) } })}\n`;
+    let content = `${JSON.stringify(header)}\n${JSON.stringify(head)}\n`;
+    while (content.length < 3 * 1024 * 1024) content += filler;
+    content += `${JSON.stringify(tail)}\n`;
+    writeFileSync(bigPath, content);
+
+    const body = await (await api("/api/sessions")).json();
+    const entry = body.sessions.find((item: any) => item.path === bigPath);
+    expect(entry).toBeTruthy();
+    expect(entry.name).toBe("head-name");
+    expect(entry.size).toBeGreaterThan(3 * 1024 * 1024);
+  }, 20_000);
+
+  test("new-session reports an extension veto", async () => {
+    const vetoed = await api("/api/new-session", { method: "POST", body: "{}" });
+    expect(vetoed.status).toBe(200);
+    expect((await vetoed.json()).cancelled).toBe(true);
+
+    const created = await api("/api/new-session", { method: "POST", body: "{}" });
+    expect(created.status).toBe(200);
+    expect((await created.json()).cancelled).toBe(false);
+  }, 15_000);
+});
+
+describe("review regressions", () => {
+  test("a slow client drops the oldest envelopes and marks overflow", () => {
+    const client = new EventClient();
+    const total = CLIENT_QUEUE_LIMIT + 40;
+    for (let seq = 1; seq <= total; seq += 1) client.push({ seq, at: 0, type: "log" });
+    expect(client.queue.length).toBe(CLIENT_QUEUE_LIMIT);
+    // Overflow happened on envelope 501: the oldest was dropped and the stream was closed.
+    expect(client.queue[0].seq).toBe(2);
+    expect(client.queue[client.queue.length - 1].seq).toBe(CLIENT_QUEUE_LIMIT + 1);
+    expect(client.closed).toBe(true);
+    expect(client.overflowed).toBe(true);
+  });
+
+  test("the replay ring strips image payloads but live clients keep them", async () => {
+    const hub = new EventHub();
+    const { client } = hub.open(null);
+    hub.publishRecord({
+      type: "message_end",
+      message: { role: "user", content: [{ type: "image", data: "QUJD", mimeType: "image/png" }] },
+    });
+    const live = (await client.next()) as any;
+    expect(live.message.content[0].data).toBe("QUJD");
+    const [replayed] = hub.recent().slice(-1) as any[];
+    expect(replayed.message.content[0].data).toBe("");
+    expect(replayed.message.content[0].mimeType).toBe("image/png");
+  });
+
+  test("a degraded command cache treats slash commands as passthrough", () => {
+    const supervisor = new PiSupervisor({
+      bin: "pi",
+      extraArgs: [],
+      workspace: workDir,
+      sessionDir: workDir,
+      sessionDirOverride: true,
+      name: "test",
+      approve: false,
+    });
+    expect(supervisor.isExtensionCommand("/deploy")).toBe(true);
+    expect(supervisor.isExtensionCommand("deploy")).toBe(false);
+  });
+});

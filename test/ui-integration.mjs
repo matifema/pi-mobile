@@ -1,0 +1,209 @@
+// Dev-only end-to-end UI harness (not part of the runtime, not a bun test).
+// Drives a server that is already running with fake pi:
+//   PI_BIN=... PI_BIN_ARGS=test/fake-pi.ts PORT=8791 bun server/index.ts
+//   BASE=http://127.0.0.1:8791 TOKEN=$(cat ~/.pi-mobile/token) bun test/ui-integration.mjs
+// Playwright is supplied by the machine image, not by the app (zero runtime deps).
+const { chromium } = await import(
+  process.env.PLAYWRIGHT_MODULE || "/home/matifema/progetti/jev-rush-hour/node_modules/playwright-core/index.mjs"
+);
+
+const BASE = process.env.BASE || "http://127.0.0.1:8791";
+const TOKEN = process.env.TOKEN;
+const OUT = process.env.OUT || "shots";
+const CHROME = process.env.CHROME_PATH || "/home/matifema/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome";
+if (!TOKEN) throw new Error("TOKEN is required");
+
+const errors = [];
+const failures = [];
+let checks = 0;
+
+function check(condition, message) {
+  checks += 1;
+  if (condition) {
+    console.log(`ok   ${message}`);
+  } else {
+    failures.push(message);
+    console.log(`FAIL ${message}`);
+  }
+}
+
+function watch(page) {
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+  });
+}
+
+const browser = await chromium.launch({ executablePath: CHROME, args: ["--no-sandbox"] });
+
+async function openApp(viewport, colorScheme = "dark") {
+  const ctx = await browser.newContext({
+    viewport,
+    deviceScaleFactor: viewport.width < 500 ? 2 : 1,
+    isMobile: viewport.width < 500,
+    hasTouch: viewport.width < 500,
+    colorScheme,
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await ctx.newPage();
+  watch(page);
+  await page.goto(`${BASE}/api/login?token=${TOKEN}`, { waitUntil: "load" });
+  await page.waitForSelector("#input");
+  await page.waitForTimeout(500);
+  return { ctx, page };
+}
+
+async function overflow(page) {
+  return page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+    offenders: [...document.querySelectorAll("body *")]
+      .filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && (rect.right > window.innerWidth + 1 || rect.left < -1);
+      })
+      .slice(0, 5)
+      .map((el) => `${el.tagName.toLowerCase()}.${String(el.className).split(" ")[0]}`),
+  }));
+}
+
+async function send(page, text) {
+  await page.fill("#input", text);
+  await page.press("#input", "Enter");
+}
+
+async function settle(page) {
+  await page.waitForFunction(() => document.getElementById("stateBtn").textContent === "idle", null, {
+    timeout: 20_000,
+  });
+}
+
+const png = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+// ---------------------------------------------------------------- mobile
+const mobile = await openApp({ width: 390, height: 844 });
+const page = mobile.page;
+const before = await page.locator(".msg-user").count();
+let layout = await overflow(page);
+check(layout.scrollWidth <= layout.innerWidth && !layout.offenders.length, `mobile has no horizontal overflow (${layout.offenders})`);
+await page.screenshot({ path: `${OUT}/app-mobile-empty.png` });
+
+const probe = `integration probe ${Date.now()}`;
+await send(page, probe);
+await page.waitForFunction((text) => document.getElementById("thread").textContent.includes(text), probe, {
+  timeout: 20_000,
+});
+await settle(page);
+check((await page.locator(".msg-user").count()) === before + 1, "send adds exactly one user message");
+check((await page.textContent("#thread")).includes(`echo: ${probe}`), "assistant echo rendered");
+await page.waitForTimeout(350);
+await page.screenshot({ path: `${OUT}/app-mobile-chat.png` });
+
+await send(page, "__slow__");
+await page.waitForFunction(() => document.getElementById("stopBtn").hidden === false, null, { timeout: 10_000 });
+await page.waitForTimeout(450);
+check((await page.textContent("#stateBtn")) === "streaming", "streaming state drives the stop button");
+await page.screenshot({ path: `${OUT}/app-mobile-streaming.png` });
+await page.click("#stopBtn");
+await settle(page);
+check((await page.isHidden("#stopBtn")) && (await page.isVisible("#sendBtn")), "stop restores the send button");
+
+await page.locator('input[type="file"]').nth(1).setInputFiles({ name: "pixel.png", mimeType: "image/png", buffer: png });
+await page.waitForSelector(".attach-thumb img", { timeout: 10_000 });
+await send(page, "image payload");
+await settle(page);
+await page.waitForTimeout(250);
+const lastUser = page.locator(".msg-user").last();
+check((await lastUser.locator(".thumb").count()) === 1, "attached image renders as a user thumbnail");
+await page.screenshot({ path: `${OUT}/app-mobile-image.png` });
+
+await send(page, "__ask__");
+await page.waitForSelector(".sheet-root.open .sheet-dialog", { timeout: 15_000 });
+await page.waitForTimeout(300);
+check((await page.textContent(".sheet-title")) === "Continue?", "extension dialog becomes a bottom sheet");
+await page.screenshot({ path: `${OUT}/app-mobile-dialog.png` });
+await page.click(".sheet-actions .btn-primary");
+await page.waitForFunction(() => !document.querySelector(".sheet-dialog"), null, { timeout: 10_000 });
+await settle(page);
+check((await page.textContent("#thread")).includes("confirmed"), "dialog answer reaches the model");
+
+await page.reload({ waitUntil: "load" });
+await page.waitForSelector(".msg-user", { timeout: 20_000 });
+await page.waitForTimeout(700);
+const reloaded = await page.evaluate(() => ({
+  users: document.querySelectorAll(".msg-user").length,
+  text: document.getElementById("thread").textContent,
+}));
+check(reloaded.users >= before + 3 && reloaded.text.includes("confirmed"), "reload resyncs the transcript from bootstrap");
+layout = await overflow(page);
+check(layout.scrollWidth <= layout.innerWidth && !layout.offenders.length, "mobile reload has no horizontal overflow");
+
+await page.fill("#input", "");
+await page.click("#input");
+await page.keyboard.type("/skill");
+await page.waitForTimeout(300);
+check((await page.isVisible("#palette")) && (await page.textContent("#palette")).includes("/skill:pptx"), "palette lists real skill commands");
+await page.screenshot({ path: `${OUT}/app-mobile-palette.png` });
+await page.keyboard.press("Escape");
+
+await page.click("#sessionBtn");
+await page.waitForSelector(".sheet-root.open .row", { timeout: 10_000 });
+await page.waitForTimeout(300);
+check((await page.locator(".sheet-body .row").count()) > 0, "session sheet lists phone sessions");
+await page.screenshot({ path: `${OUT}/app-mobile-sessions.png` });
+await page.keyboard.press("Escape");
+await mobile.ctx.close();
+
+// ---------------------------------------------------------------- desktop
+const desktop = await openApp({ width: 1280, height: 800 });
+await desktop.page.screenshot({ path: `${OUT}/app-desktop-chat.png` });
+layout = await overflow(desktop.page);
+check(layout.scrollWidth <= layout.innerWidth && !layout.offenders.length, "desktop has no horizontal overflow");
+await desktop.page.click("#modelBtn");
+await desktop.page.waitForSelector(".sheet-root.open .row", { timeout: 10_000 });
+await desktop.page.waitForTimeout(300);
+await desktop.page.screenshot({ path: `${OUT}/app-desktop-sheet.png` });
+check((await desktop.page.locator(".sheet-body .row").count()) >= 2, "model sheet lists models");
+await desktop.page.keyboard.press("Escape");
+await desktop.ctx.close();
+
+// ---------------------------------------------------------------- mock
+for (const [name, viewport] of [
+  ["mobile", { width: 390, height: 844 }],
+  ["desktop", { width: 1280, height: 800 }],
+]) {
+  const ctx = await browser.newContext({
+    viewport,
+    deviceScaleFactor: viewport.width < 500 ? 2 : 1,
+    isMobile: viewport.width < 500,
+    hasTouch: viewport.width < 500,
+    colorScheme: "dark",
+  });
+  const mockPage = await ctx.newPage();
+  watch(mockPage);
+  await mockPage.goto(`${BASE}/?mock=1&dialog=0`, { waitUntil: "load" });
+  await mockPage.waitForTimeout(900);
+  layout = await overflow(mockPage);
+  check(layout.scrollWidth <= layout.innerWidth && !layout.offenders.length, `mock ${name} has no horizontal overflow`);
+  await mockPage.screenshot({ path: `${OUT}/app-${name}-mock.png` });
+
+  const dialogPage = await ctx.newPage();
+  watch(dialogPage);
+  await dialogPage.goto(`${BASE}/?mock=1&dialog=confirm`, { waitUntil: "load" });
+  await dialogPage.waitForSelector(".sheet-root.open .sheet-dialog", { timeout: 10_000 });
+  await dialogPage.waitForTimeout(350);
+  await dialogPage.screenshot({ path: `${OUT}/app-${name}-mock-dialog.png` });
+  await ctx.close();
+}
+
+await browser.close();
+
+if (errors.length) {
+  console.log("\nconsole/page errors:");
+  for (const error of errors) console.log(`  ${error}`);
+}
+console.log(`\n${checks - failures.length}/${checks} checks passed, ${errors.length} console errors`);
+if (failures.length || errors.length) process.exit(1);

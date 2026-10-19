@@ -1,0 +1,32 @@
+[Unit]
+Description=pi-mobile — phone PWA for a pi coding session
+Documentation=file:///home/matifema/pi-mobile/README.md
+
+[Service]
+Type=simple
+WorkingDirectory=/home/matifema/pi-mobile
+ExecStart=/home/matifema/.bun/bin/bun server/index.ts
+
+Environment=PORT=8787
+Environment=HOME=%h
+# A user unit starts with a minimal PATH. Both bun and pi (the PI_BIN default) live outside it.
+Environment=PATH=%h/.bun/bin:%h/.pi/agent/bin:/usr/local/bin:/usr/bin:/bin
+
+Restart=on-failure
+RestartSec=3
+# SIGTERM the server only, so it can abort the pi child and close its stdin before the cgroup dies.
+KillMode=mixed
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pi-mobile
+
+# Hardening is deliberately narrow: pi spawns bash/git/language servers, writes under $HOME, and
+# installs packages into the workspace. Namespaces, ProtectSystem, or ProtectHome would break that.
+ProtectHome=no
+PrivateTmp=no
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

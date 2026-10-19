@@ -1,0 +1,2843 @@
+// pi mobile — client for a pi RPC session over a tailnet.
+// Plain ES module, no build step, no dependencies.
+
+import { renderMarkdown } from "./markdown.js";
+
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+const thread = $("thread");
+const transcript = $("transcript");
+const input = $("input");
+const composer = $("composer");
+const sendBtn = $("sendBtn");
+const stopBtn = $("stopBtn");
+const attachBtn = $("attachBtn");
+const attachList = $("attachments");
+const queueList = $("queue");
+const paletteEl = $("palette");
+const sheetRoot = $("sheetRoot");
+const toastsEl = $("toasts");
+const viewer = $("viewer");
+const viewerImg = $("viewerImg");
+const banner = $("banner");
+const bannerText = $("bannerText");
+
+const params = new URLSearchParams(location.search);
+const MOCK = params.get("mock") === "1";
+
+const S = {
+  mock: MOCK,
+  messages: [],
+  live: null,
+  streaming: false,
+  piRunning: true,
+  connected: false,
+  lastSeq: 0,
+  state: {},
+  stats: {},
+  commands: [],
+  models: [],
+  thinkingLevels: [],
+  queue: { steering: [], followUp: [] },
+  dialogs: [],
+  activeDialog: null,
+  workspace: "",
+  version: "",
+  attachments: [],
+  tools: new Map(),
+  openTools: new Set(),
+  extStatus: new Map(),
+  sheet: null,
+  sheetGen: 0,
+  palette: { open: false, items: [], active: 0, query: "" },
+  liveRoot: null,
+  liveBlocks: new Map(),
+  liveTimer: 0,
+  liveAt: 0,
+  nearBottom: true,
+  loginShown: false,
+  bootstrapRetries: 0,
+};
+
+const ICONS = {
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4L19 6.8"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  terminal: '<svg viewBox="0 0 24 24"><path d="m5 8 3.6 4L5 16"/><path d="M12 16h7"/></svg>',
+  file: '<svg viewBox="0 0 24 24"><path d="M7 3.5h6.5L18 8v12.5H7z"/><path d="M13.5 3.5V8H18"/></svg>',
+  pencil: '<svg viewBox="0 0 24 24"><path d="M4 20h4L20 8l-4-4L4 16z"/><path d="m14 6 4 4"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m15.5 15.5 4 4"/></svg>',
+  folder: '<svg viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>',
+  globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.4 2.2 3.6 5 3.6 8s-1.2 5.8-3.6 8c-2.4-2.2-3.6-5-3.6-8S9.6 6.2 12 4z"/></svg>',
+  spark: '<svg viewBox="0 0 24 24"><path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.2l-1.8-5.6L4.5 10.8 10.2 9z"/></svg>',
+  tool: '<svg viewBox="0 0 24 24"><path d="M14.5 6.5a3.5 3.5 0 0 0 4.7 4.7L13 17.4a2.4 2.4 0 1 1-3.4-3.4z"/><path d="m6 6 3 3"/></svg>',
+  camera: '<svg viewBox="0 0 24 24"><path d="M4 8.5h3l1.5-2h7l1.5 2h3v10H4z"/><circle cx="12" cy="13.2" r="3"/></svg>',
+  image: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5L14 17l2.5-2.5L20 18"/></svg>',
+  switch: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
+};
+
+const TOOL_ICONS = {
+  bash: "terminal", terminal: "terminal", shell: "terminal", exec: "terminal",
+  read: "file", write: "file", edit: "pencil", patch: "pencil",
+  grep: "search", glob: "search", search: "search", find: "search",
+  ls: "folder", list: "folder",
+  webfetch: "globe", fetch: "globe", websearch: "globe", browse: "globe",
+  task: "spark", agent: "spark", subagent: "spark",
+};
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ---------------------------------------------------------------- DOM utils
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = String(value);
+      else if (key === "html") node.innerHTML = value;
+      else if (key === "dataset") {
+        for (const [dk, dv] of Object.entries(value)) {
+          if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+        }
+      } else if (key === "style") node.setAttribute("style", value);
+      else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2).toLowerCase(), value);
+      else if (key === "aria") {
+        for (const [ak, av] of Object.entries(value)) node.setAttribute(`aria-${ak}`, String(av));
+      } else node.setAttribute(key, value === true ? "" : String(value));
+    }
+  }
+  appendAll(node, children);
+  return node;
+}
+
+function appendAll(node, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+}
+
+function basename(path) {
+  if (!path) return "";
+  return String(path).replace(/\/+$/, "").split("/").pop() || String(path);
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function isImageBlock(block) {
+  return block && block.type === "image" && typeof block.data === "string";
+}
+
+function imageSrc(block) {
+  if (block.data.startsWith("data:")) return block.data;
+  return `data:${block.mimeType || "image/jpeg"};base64,${block.data}`;
+}
+
+function messageText(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  return message.content
+    .filter((block) => block && block.type === "text")
+    .map((block) => block.text || "")
+    .join("\n\n");
+}
+
+function messageImages(message) {
+  if (!Array.isArray(message?.content)) return [];
+  return message.content.filter(isImageBlock);
+}
+
+const ANSI_ESCAPE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/** Extension output is written for a terminal; strip its color codes before display. */
+function plainText(value) {
+  return String(value ?? "").replace(ANSI_ESCAPE, "");
+}
+
+function oneLine(value, max = 120) {
+  return plainText(value).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function formatTokens(count) {
+  const n = Number(count);
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+
+function formatCost(cost) {
+  const n = Number(cost);
+  if (!Number.isFinite(n)) return "—";
+  if (n === 0) return "$0";
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+function formatDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 10_000) return `${(n / 1000).toFixed(1)}s`;
+  return `${Math.round(n / 1000)}s`;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n)) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} kB`;
+  return `${n} B`;
+}
+
+function formatClock(timestamp) {
+  const n = Number(timestamp);
+  if (!Number.isFinite(n)) return "";
+  return new Date(n).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function relativeTime(timestamp) {
+  const n = Number(timestamp);
+  if (!Number.isFinite(n)) return "";
+  const diff = Date.now() - n;
+  if (diff < 45_000) return "just now";
+  if (diff < 3_600_000) return `${Math.max(1, Math.round(diff / 60_000))}m ago`;
+  if (diff < 86_400_000) return `${Math.max(1, Math.round(diff / 3_600_000))}h ago`;
+  if (diff < 7 * 86_400_000) return `${Math.max(1, Math.round(diff / 86_400_000))}d ago`;
+  return new Date(n).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+// --------------------------------------------------------------------- HTTP
+async function api(method, path, body) {
+  const init = { method, credentials: "same-origin", headers: {} };
+  if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch {
+    throw new ApiError(0, "network unavailable");
+  }
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const message = data && typeof data.error === "string" ? data.error : res.statusText || "request failed";
+    throw new ApiError(res.status, message);
+  }
+  return data;
+}
+
+async function refreshHealth() {
+  try {
+    const res = await fetch("/healthz", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (typeof data.piRunning === "boolean" && data.piRunning !== S.piRunning) {
+      S.piRunning = data.piRunning;
+      renderStatus();
+      updateSendState();
+    }
+  } catch {
+    // healthz is advisory; bootstrap already carries the useful state
+  }
+}
+
+async function refreshBootstrap({ quiet = false } = {}) {
+  try {
+    const data = await api("GET", "/api/bootstrap");
+    applyBootstrap(data);
+    void refreshHealth();
+    hideBanner();
+    // A child that is still loading extensions answers with empty commands/models.
+    const ready = Boolean(S.state.model) && S.models.length > 0 && S.commands.length > 0;
+    if (!ready && !S.mock && !S.streaming && S.bootstrapRetries < 6) {
+      S.bootstrapRetries += 1;
+      window.setTimeout(() => {
+        if (S.piRunning && !S.streaming) refreshBootstrap({ quiet: true });
+      }, 1500);
+    } else if (ready) {
+      S.bootstrapRetries = 0;
+    }
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return false;
+    }
+    if (!quiet) showBanner("offline — retrying");
+    return false;
+  }
+}
+
+function applyBootstrap(data) {
+  if (!data) return;
+  const previousSession = S.state.sessionFile;
+  const nextSession = data.state?.sessionFile;
+  if (previousSession && nextSession && previousSession !== nextSession) {
+    S.tools.clear();
+    S.openTools.clear();
+  }
+  S.state = { ...S.state, ...(data.state || {}) };
+  if (data.stats) S.stats = data.stats;
+  if (Array.isArray(data.commands)) S.commands = data.commands;
+  if (Array.isArray(data.models) && data.models.length) S.models = data.models;
+  if (Array.isArray(data.thinkingLevels) && data.thinkingLevels.length) S.thinkingLevels = data.thinkingLevels;
+  if (data.queue) S.queue = { steering: data.queue.steering || [], followUp: data.queue.followUp || [] };
+  if (Array.isArray(data.dialogs)) {
+    S.dialogs = data.dialogs.map(normalizeDialog);
+    if (S.activeDialog && !S.dialogs.some((dialog) => dialog.id === S.activeDialog)) {
+      S.activeDialog = null;
+      if (S.sheet?.dialog) closeSheet();
+    }
+  }
+  if (typeof data.workspace === "string" && data.workspace) S.workspace = data.workspace;
+  if (data.version) S.version = data.version;
+  if (Number.isFinite(Number(data.lastSeq))) S.lastSeq = Number(data.lastSeq);
+
+  // A degraded bootstrap may omit messages; never blank an existing transcript.
+  const incoming = Array.isArray(data.messages)
+    ? data.messages.filter((message) => message && message.role !== "system")
+    : S.messages.filter((message) => !message._optimistic);
+  const optimistic = S.messages.filter(
+    (message) =>
+      message._optimistic &&
+      !incoming.some(
+        (candidate) =>
+          candidate.role === "user" &&
+          messageText(candidate).trim() === messageText(message).trim() &&
+          messageImages(candidate).length === messageImages(message).length
+      )
+  );
+  S.messages = [...incoming, ...optimistic];
+  S.live = null;
+  S.streaming = Boolean(S.state.isStreaming);
+  S.piRunning = true;
+  renderAll();
+  queueDialogs();
+}
+
+// ------------------------------------------------------------------ boot
+let bound = false;
+function bindUI() {
+  if (bound) return;
+  bound = true;
+  $("sessionBtn").addEventListener("click", openSessionsSheet);
+  $("modelBtn").addEventListener("click", openModelSheet);
+  $("ctxBtn").addEventListener("click", openContextSheet);
+  $("stateBtn").addEventListener("click", openContextSheet);
+  $("thinkingBtn").addEventListener("click", openThinkingSheet);
+  $("ctxPctBtn").addEventListener("click", openContextSheet);
+  $("bannerRetry").addEventListener("click", () => {
+    refreshBootstrap().then((ok) => ok && connectSSE());
+  });
+
+  composer.addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendDraft();
+  });
+  stopBtn.addEventListener("click", abortRun);
+  attachBtn.addEventListener("click", openAttachSheet);
+
+  input.addEventListener("input", () => {
+    autosize();
+    updateSendState();
+    updatePaletteFromInput();
+  });
+  input.addEventListener("keydown", onComposerKey);
+  input.addEventListener("focus", () => {
+    updatePaletteFromInput();
+    window.setTimeout(() => {
+      syncViewport();
+      scrollToBottom(true);
+    }, 260);
+  });
+  input.addEventListener("blur", () => window.setTimeout(syncViewport, 120));
+
+  transcript.addEventListener("scroll", () => {
+    S.nearBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 140;
+  }, { passive: true });
+
+  transcript.addEventListener("click", onTranscriptClick);
+  viewer.addEventListener("click", (event) => {
+    if (event.target === viewer) closeViewer();
+  });
+  $("viewerClose").addEventListener("click", closeViewer);
+
+  document.addEventListener("keydown", onGlobalKey);
+  window.addEventListener("paste", onPaste);
+  window.addEventListener("resize", () => {
+    autosize();
+    syncViewport();
+  });
+  window.addEventListener("online", () => showBanner("reconnecting…"));
+  window.addEventListener("offline", () => showBanner("offline"));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumeStream();
+  });
+  window.addEventListener("pageshow", resumeStream);
+
+  initDragDrop();
+  initFileInputs();
+  initViewportTracking();
+  initDockTracking();
+  autosize();
+  updateSendState();
+}
+
+async function start() {
+  bindUI();
+  if (S.mock) {
+    initMock();
+    return;
+  }
+  registerServiceWorker();
+  const ok = await refreshBootstrap();
+  if (ok) {
+    connectSSE();
+  } else if (!S.loginShown) {
+    window.setTimeout(start, 4000);
+  }
+}
+
+// --------------------------------------------------------------- rendering
+function renderAll() {
+  renderHeader();
+  renderStatus();
+  renderTranscript();
+  renderQueue();
+  renderAttachments();
+  updateSendState();
+}
+
+function sessionTitle() {
+  const name = S.state.sessionName;
+  if (name) return name;
+  if (S.state.sessionFile) return basename(S.state.sessionFile).replace(/\.jsonl$/, "");
+  return "pi mobile";
+}
+
+function workspaceShort() {
+  if (!S.workspace) return "no workspace";
+  const home = S.workspace.replace(/^\/(home|Users)\/[^/]+/, "~");
+  return home === "~" ? "~" : home;
+}
+
+function currentModel() {
+  return S.state.model || (S.models.length ? S.models[0] : null);
+}
+
+function modelLabel() {
+  const model = currentModel();
+  if (!model) return "—";
+  return model.name || model.id || model.modelId || "model";
+}
+
+function modelFull() {
+  const model = currentModel();
+  if (!model) return "";
+  return [model.provider, model.id || model.modelId].filter(Boolean).join("/");
+}
+
+function contextPercent() {
+  const usage = S.stats.contextUsage || {};
+  // pi reports `percent: null` right after compaction; Number(null) would render a full ring at 0%.
+  if (usage.percent !== null && usage.percent !== undefined && Number.isFinite(Number(usage.percent))) {
+    return clamp(Number(usage.percent), 0, 100);
+  }
+  const tokens = Number(usage.tokens);
+  const window = Number(usage.contextWindow);
+  if (Number.isFinite(tokens) && Number.isFinite(window) && window > 0) return clamp((tokens / window) * 100, 0, 100);
+  return null;
+}
+
+function renderHeader() {
+  const title = sessionTitle();
+  $("sessionName").textContent = title;
+  $("sessionSub").textContent = workspaceShort();
+  document.title = title && title !== "pi mobile" ? `${title} · pi mobile` : "pi mobile";
+
+  const chip = $("modelBtn");
+  chip.textContent = modelLabel();
+  chip.title = modelFull() || "Choose model";
+
+  const pct = contextPercent();
+  const circumference = 56.55;
+  const ring = $("ctxBtn");
+  const fill = $("ringFill");
+  const offset = pct === null ? circumference : circumference * (1 - pct / 100);
+  fill.style.strokeDashoffset = String(offset);
+  ring.dataset.level = pct !== null && pct >= 90 ? "high" : "normal";
+  ring.setAttribute("aria-label", pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`);
+}
+
+function renderStatus() {
+  const pct = contextPercent();
+  const thinking = S.state.thinkingLevel || "—";
+  const dot = $("statusDot");
+  dot.dataset.state = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
+  dot.setAttribute("aria-label", !S.piRunning ? "pi offline" : S.streaming ? "pi streaming" : "pi idle");
+
+  const stateBtn = $("stateBtn");
+  stateBtn.textContent = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
+  stateBtn.dataset.live = S.streaming ? "true" : "false";
+  stateBtn.disabled = false;
+
+  $("modelStatus").textContent = modelLabel();
+  $("thinkingBtn").textContent = `think ${thinking}`;
+  $("ctxPctBtn").textContent = pct === null ? "ctx —" : `ctx ${Math.round(pct)}%`;
+  $("costItem").textContent = formatCost(S.stats.cost);
+
+  const ext = $("extStatus");
+  const entries = [...S.extStatus.values()].filter(Boolean);
+  ext.textContent = entries.join(" · ");
+  ext.hidden = entries.length === 0;
+}
+
+function renderTranscript() {
+  const previousScroll = transcript.scrollTop;
+  thread.textContent = "";
+  S.liveRoot = null;
+  S.liveBlocks.clear();
+
+  const visible = S.messages.filter((message) => message && message.role !== "system");
+  const empty = visible.length === 0 && !S.live;
+  $("empty").hidden = !empty;
+  transcript.classList.toggle("is-empty", empty);
+
+  for (const message of visible) appendMessage(thread, message);
+  if (S.live) syncLive();
+
+  if (S.nearBottom) {
+    transcript.scrollTop = transcript.scrollHeight;
+  } else {
+    transcript.scrollTop = previousScroll;
+  }
+}
+
+function appendMessage(parent, message) {
+  if (message.role === "toolResult") {
+    if (applyToolResult(message)) return;
+    parent.append(renderOrphanToolResult(message));
+    return;
+  }
+  const node = renderMessage(message);
+  if (node) parent.append(node);
+}
+
+function renderMessage(message) {
+  switch (message.role) {
+    case "user":
+      return renderUserMessage(message);
+    case "assistant":
+      return renderAssistantMessage(message);
+    case "bashExecution":
+      return renderBashExecution(message);
+    case "custom":
+      return renderCustomMessage(message);
+    case "compactionSummary":
+      return renderCompactionSummary(message);
+    case "branchSummary":
+      return renderBranchSummary(message);
+    default: {
+      const text = messageText(message);
+      if (!text) return null;
+      return h(
+        "div",
+        { class: "notice" },
+        h("span", { class: "notice-tag", text: message.role || "message" }),
+        h("div", { class: "prose", html: renderMarkdown(text) })
+      );
+    }
+  }
+}
+
+function copyButton(getText, label = "copy") {
+  const button = h("button", { class: "msg-copy", type: "button" }, label);
+  button.addEventListener("click", async () => {
+    const ok = await copyText(getText());
+    if (ok) flashLabel(button, "copied");
+  });
+  return button;
+}
+
+function footMeta(message) {
+  const parts = [];
+  if (message.role === "assistant" && message.model) parts.push(h("span", { text: message.model }));
+  const clock = formatClock(message.timestamp);
+  if (clock) parts.push(h("span", { text: clock }));
+  if (message.role === "assistant" && message.usage?.totalTokens) {
+    parts.push(h("span", { text: `${formatTokens(message.usage.totalTokens)} tok` }));
+  }
+  if (message.role === "assistant" && message.stopReason === "aborted") parts.push(h("span", { text: "stopped" }));
+  if (message.role === "assistant" && message.stopReason === "length") parts.push(h("span", { text: "truncated" }));
+  if (messageText(message).trim()) parts.push(copyButton(() => messageText(message)));
+  const foot = h("div", { class: "msg-foot" });
+  parts.forEach((part, index) => {
+    if (index) foot.append(h("span", { class: "sep" }, "·"));
+    foot.append(part);
+  });
+  return foot;
+}
+
+function renderUserMessage(message) {
+  const node = h("article", { class: "msg msg-user" });
+  const images = messageImages(message);
+  if (images.length) node.append(h("div", { class: "user-images" }, images.map((image) => imageThumb(image, 72))));
+  const text = messageText(message);
+  if (text.trim()) node.append(h("div", { class: "bubble prose", html: renderMarkdown(text) }));
+  node.append(footMeta(message));
+  return node;
+}
+
+function renderAssistantMessage(message) {
+  const blocks = h("div", { class: "blocks" });
+  for (const block of Array.isArray(message.content) ? message.content : []) {
+    const el = renderContentBlock(block, message.usage?.reasoning);
+    if (el) blocks.append(el);
+  }
+
+  if (!blocks.childElementCount) {
+    const node = h("article", { class: "msg msg-assistant" });
+    if (message.errorMessage) {
+      node.append(h("div", { class: "msg-error", text: message.errorMessage }));
+    } else {
+      const label = message.stopReason === "aborted" ? "stopped" : "no response";
+      node.append(h("div", { class: "rule", text: label }));
+    }
+    return node;
+  }
+
+  const node = h("article", { class: "msg msg-assistant" }, blocks);
+  if (message.errorMessage) node.append(h("div", { class: "msg-error", text: message.errorMessage }));
+  node.append(footMeta(message));
+  return node;
+}
+
+function renderContentBlock(block, reasoningTokens) {
+  if (!block) return null;
+  if (block.type === "text") return h("div", { class: "prose", html: renderMarkdown(block.text || "") });
+  if (block.type === "thinking") return thinkingBlock(block.thinking || "", false, reasoningTokens);
+  if (block.type === "toolCall") return renderToolCard(block);
+  if (block.type === "image") return h("div", { class: "user-images" }, imageThumb(block, 120));
+  return null;
+}
+
+function thinkingBlock(text, live, tokens) {
+  const details = h("details", { class: "thinking", dataset: { live: live ? "true" : "false" } });
+  const summary = h("summary");
+  const body = h("div", { class: "think-body" });
+  body.textContent = text;
+  summary.textContent = `thinking · ${tokens || estimateTokens(text)} tok`;
+  details.append(summary, body);
+  return details;
+}
+
+function estimateTokens(text) {
+  return Math.max(0, Math.round(String(text || "").length / 4));
+}
+
+function renderCustomMessage(message) {
+  const node = h("div", { class: "notice" });
+  node.append(h("span", { class: "notice-tag", text: message.customType || "extension" }));
+  const text = messageText(message);
+  if (text) node.append(h("div", { class: "prose", html: renderMarkdown(text) }));
+  return node;
+}
+
+function renderCompactionSummary(message) {
+  const details = h("details", { class: "notice-details" });
+  details.append(
+    h("summary", { text: `context compacted · ${formatTokens(message.tokensBefore)} tokens before` }),
+    h("div", { class: "prose", html: renderMarkdown(message.summary || "") })
+  );
+  return h("div", { class: "notice" }, details);
+}
+
+function renderBranchSummary(message) {
+  const details = h("details", { class: "notice-details" });
+  details.append(
+    h("summary", { text: "branch summary" }),
+    h("div", { class: "prose", html: renderMarkdown(message.summary || "") })
+  );
+  return h("div", { class: "notice" }, details);
+}
+
+function renderBashExecution(message) {
+  const call = { id: `bash-${message.timestamp}`, name: "bash", arguments: { command: message.command } };
+  const info = {
+    status: message.cancelled || (message.exitCode !== undefined && message.exitCode !== 0) ? "error" : "done",
+    output: message.output || "",
+    images: [],
+    durationMs: null,
+  };
+  return toolCard(call, info);
+}
+
+function imageThumb(block, size) {
+  const src = imageSrc(block);
+  const button = h("button", {
+    class: "thumb",
+    type: "button",
+    "aria-label": "Open image",
+    style: size && size !== 72 ? `width:${size}px;height:${size}px` : null,
+  });
+  button.append(h("img", { src, alt: "Attached image", loading: "lazy" }));
+  button.addEventListener("click", () => openViewer(src));
+  return button;
+}
+
+// -------------------------------------------------------------------- tools
+function toolIconName(name) {
+  const key = String(name || "").toLowerCase();
+  if (TOOL_ICONS[key]) return TOOL_ICONS[key];
+  if (key.includes("bash") || key.includes("shell")) return "terminal";
+  if (key.includes("read") || key.includes("write")) return "file";
+  if (key.includes("search") || key.includes("grep")) return "search";
+  return "tool";
+}
+
+function partialArgsSummary(raw) {
+  const match = String(raw || "").match(/"(command|file_path|path|pattern|query|url)"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (match) {
+    try {
+      return JSON.parse(`"${match[2]}"`);
+    } catch {
+      return match[2];
+    }
+  }
+  return oneLine(String(raw || "").replace(/[{}\[\]"]/g, " "), 90);
+}
+
+function toolSummary(call) {
+  if (call._raw !== undefined && (!call.arguments || !Object.keys(call.arguments).length)) {
+    return partialArgsSummary(call._raw);
+  }
+  const args = call.arguments || {};
+  if (typeof args === "string") return oneLine(args);
+  const picked =
+    args.command ?? args.file_path ?? args.path ?? args.pattern ?? args.query ?? args.url ?? args.description ?? args.name ?? args.prompt;
+  if (picked !== undefined && picked !== null) return oneLine(picked);
+  const key = Object.keys(args)[0];
+  if (!key) return "";
+  const value = args[key];
+  return oneLine(typeof value === "string" ? value : JSON.stringify(value));
+}
+
+function contentParts(content) {
+  if (typeof content === "string") return { text: content, images: [] };
+  let text = "";
+  const images = [];
+  const list = Array.isArray(content) ? content : [];
+  for (const part of list) {
+    if (!part) continue;
+    if (part.type === "text" && typeof part.text === "string") {
+      text += (text ? "\n" : "") + part.text;
+    } else if (isImageBlock(part)) {
+      images.push(part);
+    }
+  }
+  return { text, images };
+}
+
+function toolCard(call, info) {
+  const data = info || { status: "pending", output: "", images: [] };
+  const node = h("article", { class: "tool", dataset: { toolId: call.id, status: data.status || "pending" } });
+  const iconEl = h("span", { class: "tool-icon", html: ICONS[toolIconName(call.name)] });
+  const nameEl = h("span", { class: "tool-name" });
+  const argEl = h("span", { class: "tool-arg" });
+  const durationEl = h("span", { class: "tool-dur" });
+  const dot = h("span", { class: "tool-dot" });
+  const head = h(
+    "button",
+    { class: "tool-head", type: "button", "aria-expanded": "false" },
+    iconEl,
+    nameEl,
+    argEl,
+    h("span", { class: "tool-meta" }, durationEl, dot)
+  );
+  const out = h("pre", { class: "tool-out" });
+  const note = h("div", { class: "tool-note" });
+  const imgs = h("div", { class: "tool-imgs" });
+  const body = h("div", { class: "tool-body" }, out, note, imgs);
+  node.append(head, body);
+  node._refs = { head, nameEl, argEl, durationEl, body, out, note, imgs };
+  node._call = call;
+  node._open = false;
+  head.addEventListener("click", () => {
+    setToolOpen(node, !node._open);
+    if (node._open) S.openTools.add(call.id);
+    else S.openTools.delete(call.id);
+  });
+  paintToolCard(node, call, data, true);
+  return node;
+}
+
+function setToolOpen(node, open) {
+  node._open = open;
+  node._refs.body.hidden = !open;
+  node._refs.head.setAttribute("aria-expanded", String(open));
+}
+
+function paintToolCard(node, call, info, initial = false) {
+  const refs = node._refs;
+  const status = info?.status || "pending";
+  const previousStatus = node.dataset.status;
+  node.dataset.status = status;
+  node._call = call;
+
+  refs.nameEl.textContent = call.name || "tool";
+  const summary = toolSummary(call);
+  refs.argEl.textContent = summary;
+  refs.argEl.dataset.empty = summary ? "false" : "true";
+  refs.durationEl.textContent = formatDuration(info?.durationMs);
+  refs.durationEl.hidden = !info?.durationMs;
+
+  const output = typeof info?.output === "string" ? info.output : "";
+  refs.out.textContent = output;
+  const noteText =
+    info?.note || (!output ? (status === "running" ? "running…" : status === "error" ? "failed" : "") : "");
+  refs.note.textContent = noteText;
+  refs.note.hidden = !noteText || Boolean(output);
+
+  refs.imgs.textContent = "";
+  for (const image of info?.images || []) refs.imgs.append(imageThumb(image, 56));
+
+  if (initial) {
+    setToolOpen(node, status === "running" || status === "error" || S.openTools.has(call.id));
+  } else if (status !== previousStatus) {
+    if (status === "error" || status === "running") setToolOpen(node, true);
+    else if (status === "done") setToolOpen(node, S.openTools.has(call.id));
+  }
+}
+
+function findToolCard(id) {
+  if (!id) return null;
+  try {
+    return thread.querySelector(`.tool[data-tool-id="${CSS.escape(id)}"]`);
+  } catch {
+    return null;
+  }
+}
+
+function updateToolCard(id) {
+  const card = findToolCard(id);
+  if (!card) return false;
+  paintToolCard(card, card._call, S.tools.get(id) || { status: "pending", output: "", images: [] });
+  return true;
+}
+
+function renderToolCard(call) {
+  const info = S.tools.get(call.id) || { status: "pending", output: "", images: [], durationMs: null };
+  return toolCard(call, info);
+}
+
+function applyToolResult(message) {
+  const existing = S.tools.get(message.toolCallId) || {};
+  const { text, images } = contentParts(message.content);
+  S.tools.set(message.toolCallId, {
+    ...existing,
+    status: message.isError ? "error" : "done",
+    output: text || existing.output || "",
+    images: images.length ? images : existing.images || [],
+    durationMs: message.durationMs ?? existing.durationMs,
+  });
+  const card = findToolCard(message.toolCallId);
+  if (!card) return false;
+  paintToolCard(card, card._call, S.tools.get(message.toolCallId));
+  return true;
+}
+
+function renderOrphanToolResult(message) {
+  const { text, images } = contentParts(message.content);
+  const call = { id: message.toolCallId || `tool-${message.timestamp}`, name: message.toolName || "tool", arguments: {} };
+  return toolCard(call, {
+    status: message.isError ? "error" : "done",
+    output: text,
+    images,
+    durationMs: message.durationMs,
+  });
+}
+
+// ---------------------------------------------------------------- live view
+function liveInfoFor(id) {
+  return S.tools.get(id) || { status: "pending", output: "", images: [], durationMs: null };
+}
+
+function createLiveBlock(block) {
+  if (block.type === "text") {
+    return { kind: "text", node: h("div", { class: "prose" }), text: null };
+  }
+  if (block.type === "thinking") {
+    const details = h("details", { class: "thinking", dataset: { live: "true" } });
+    const summary = h("summary", { text: "thinking" });
+    const body = h("div", { class: "think-body" });
+    details.append(summary, body);
+    return { kind: "thinking", node: details, summary, body, text: null, tokens: -1 };
+  }
+  if (block.type === "toolCall") {
+    const node = toolCard({ ...block, arguments: block.arguments || {} }, liveInfoFor(block.id));
+    return { kind: "toolCall", node, callId: block.id };
+  }
+  if (block.type === "image") {
+    return { kind: "image", node: h("div", { class: "user-images" }, imageThumb(block, 120)), text: null };
+  }
+  return null;
+}
+
+function updateLiveBlock(entry, block) {
+  if (entry.kind === "text") {
+    const text = block.text || "";
+    if (text !== entry.text) {
+      entry.text = text;
+      entry.node.innerHTML = renderMarkdown(text);
+    }
+    return;
+  }
+  if (entry.kind === "thinking") {
+    const text = block.thinking || "";
+    if (text !== entry.text) {
+      entry.text = text;
+      entry.body.textContent = text;
+    }
+    const tokens = estimateTokens(text);
+    if (tokens !== entry.tokens) {
+      entry.tokens = tokens;
+      entry.summary.textContent = `thinking · ${tokens} tok`;
+    }
+    return;
+  }
+  if (entry.kind === "toolCall") {
+    const call = { ...block, arguments: block.arguments || {} };
+    if (entry.callId !== block.id) {
+      const replacement = toolCard(call, liveInfoFor(block.id));
+      entry.node.replaceWith(replacement);
+      entry.node = replacement;
+      entry.callId = block.id;
+      return;
+    }
+    paintToolCard(entry.node, call, liveInfoFor(block.id));
+  }
+}
+
+function syncLive() {
+  if (!S.live) {
+    if (S.liveRoot) {
+      S.liveRoot.remove();
+      S.liveRoot = null;
+      S.liveBlocks.clear();
+    }
+    return;
+  }
+
+  if (!S.liveRoot) {
+    const blocks = h("div", { class: "blocks" });
+    const label = h("span", { text: "streaming" });
+    const foot = h("div", { class: "msg-foot" }, label, h("span", { class: "sep" }, "·"), copyButton(() => messageText(S.live)));
+    const root = h("article", { class: "msg msg-assistant is-live" }, blocks, foot);
+    root._label = label;
+    root._blocks = blocks;
+    thread.append(root);
+    S.liveRoot = root;
+  }
+
+  const content = Array.isArray(S.live.content) ? S.live.content : [];
+  for (const [index, entry] of S.liveBlocks) {
+    if (index >= content.length || entry.kind !== content[index].type) {
+      entry.node.remove();
+      S.liveBlocks.delete(index);
+    }
+  }
+
+  content.forEach((block, index) => {
+    let entry = S.liveBlocks.get(index);
+    if (!entry) {
+      entry = createLiveBlock(block);
+      if (!entry) return;
+      S.liveBlocks.set(index, entry);
+    }
+    updateLiveBlock(entry, block);
+    S.liveRoot._blocks.append(entry.node);
+  });
+
+  const label = S.liveRoot._label;
+  const model = S.live.model || currentModel()?.name || "pi";
+  const sessionUsage = S.live.usage;
+  const tokenText = sessionUsage?.totalTokens ? ` · ${formatTokens(sessionUsage.totalTokens)} tok` : "";
+  label.textContent = `${model}${tokenText}${S.streaming ? " · streaming" : ""}`;
+
+  if (S.nearBottom) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function scheduleLive() {
+  if (S.liveTimer) return;
+  S.liveTimer = requestAnimationFrame(() => {
+    S.liveTimer = 0;
+    const now = performance.now();
+    if (now - S.liveAt < 55) {
+      window.setTimeout(scheduleLive, 55 - (now - S.liveAt));
+      return;
+    }
+    S.liveAt = now;
+    syncLive();
+  });
+}
+
+// --------------------------------------------------------------- SSE events
+let eventSource = null;
+let sseBackoff = 1500;
+
+function connectSSE() {
+  if (S.mock || !("EventSource" in window)) return;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  let source;
+  try {
+    source = new EventSource("/api/events");
+  } catch {
+    showBanner("offline — retrying");
+    scheduleReconnect();
+    return;
+  }
+  eventSource = source;
+  source.addEventListener("open", () => {
+    const wasConnected = S.connected;
+    S.connected = true;
+    sseBackoff = 1500;
+    hideBanner();
+    if (wasConnected && !S.streaming) refreshBootstrap({ quiet: true });
+  });
+  source.addEventListener("pi", onEvent);
+  source.addEventListener("message", onEvent);
+  source.addEventListener("error", () => {
+    if (eventSource !== source) return;
+    S.connected = false;
+    showBanner("connection lost — retrying");
+    // Stop EventSource's own fixed retry loop so an expired cookie cannot spin forever.
+    source.close();
+    eventSource = null;
+    void recoverStream();
+  });
+}
+
+// A 401 on /api/events means the cookie expired: bootstrap routes it to the login sheet instead
+// of retrying forever behind a "connection lost" banner.
+async function recoverStream() {
+  const ok = await refreshBootstrap({ quiet: true });
+  if (S.loginShown) return;
+  if (!ok) showBanner("offline — retrying");
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (S.mock || S.loginShown) return;
+  const delay = sseBackoff;
+  sseBackoff = Math.min(sseBackoff * 2, 30_000);
+  window.setTimeout(() => {
+    if (!eventSource && !S.loginShown) connectSSE();
+  }, delay);
+}
+
+// A phone resuming from sleep can hold a half-open EventSource; refresh and reopen on resume.
+function resumeStream() {
+  if (S.mock || S.loginShown) return;
+  if (S.connected) return;
+  refreshBootstrap({ quiet: true }).then((ok) => {
+    if (ok && !eventSource) connectSSE();
+  });
+}
+
+function onEvent(event) {
+  let record;
+  try {
+    record = JSON.parse(event.data);
+  } catch {
+    return;
+  }
+  const seq = Number(record.seq ?? event.lastEventId);
+  onRecord(record, Number.isFinite(seq) ? seq : 0);
+}
+
+function onRecord(record, seq) {
+  if (!record || typeof record.type !== "string") return;
+  if (record.type !== "resync" && seq && seq <= S.lastSeq) return;
+  S.lastSeq = Math.max(S.lastSeq, seq || 0);
+
+  switch (record.type) {
+    case "resync":
+      refreshBootstrap({ quiet: true });
+      break;
+    case "status":
+      if (typeof record.piRunning === "boolean") S.piRunning = record.piRunning;
+      if (typeof record.streaming === "boolean") S.streaming = record.streaming;
+      if (typeof record.workspace === "string" && record.workspace !== S.workspace) {
+        S.workspace = record.workspace;
+        renderHeader();
+      }
+      renderStatus();
+      updateSendState();
+      break;
+    case "spawn":
+      if (record.ok === false) {
+        showToast(`pi failed to start${record.error ? `: ${record.error}` : ""}`, "error");
+      } else {
+        showToast("pi restarted", "info");
+        // The first bootstrap can race extension loading; retry once if it came back empty.
+        if (!S.commands.length || !S.models.length || !S.state.model) {
+          window.setTimeout(() => refreshBootstrap({ quiet: true }), 500);
+        }
+      }
+      break;
+    case "log":
+      if (record.level === "error") console.warn("[pi]", record.message);
+      break;
+    case "message_start":
+      if (record.message?.role === "assistant") {
+        S.live = {
+          role: "assistant",
+          content: [],
+          model: record.message.model,
+          provider: record.message.provider,
+          usage: record.message.usage,
+          timestamp: record.message.timestamp || Date.now(),
+        };
+        S.streaming = true;
+        renderStatus();
+        updateSendState();
+        syncLive();
+      }
+      break;
+    case "message_update":
+      handleMessageUpdate(record);
+      break;
+    case "message_end":
+      handleMessageEnd(record.message);
+      break;
+    case "tool_execution_start":
+      S.tools.set(record.toolCallId, {
+        status: "running",
+        output: "",
+        images: [],
+        durationMs: null,
+        args: record.args,
+      });
+      updateToolCard(record.toolCallId);
+      break;
+    case "tool_execution_update": {
+      const { text, images } = contentParts(record.partialResult?.content ?? record.partialResult);
+      const existing = S.tools.get(record.toolCallId) || {};
+      S.tools.set(record.toolCallId, {
+        ...existing,
+        status: "running",
+        output: text || existing.output || "",
+        images: images.length ? images : existing.images || [],
+      });
+      updateToolCard(record.toolCallId);
+      break;
+    }
+    case "tool_execution_end": {
+      const { text, images } = contentParts(record.result?.content ?? record.result);
+      const existing = S.tools.get(record.toolCallId) || {};
+      S.tools.set(record.toolCallId, {
+        ...existing,
+        status: record.isError ? "error" : "done",
+        output: text || existing.output || "",
+        images: images.length ? images : existing.images || [],
+        durationMs: record.durationMs ?? existing.durationMs,
+      });
+      updateToolCard(record.toolCallId);
+      break;
+    }
+    case "queue_update":
+      S.queue = { steering: record.steering || [], followUp: record.followUp || [] };
+      renderQueue();
+      break;
+    case "thinking_level_changed":
+      S.state.thinkingLevel = record.level;
+      renderStatus();
+      break;
+    case "session_info_changed":
+      S.state.sessionName = record.name || "";
+      renderHeader();
+      break;
+    case "agent_start":
+      S.streaming = true;
+      renderStatus();
+      updateSendState();
+      break;
+    case "agent_settled":
+      S.streaming = false;
+      if (S.live) {
+        S.live = null;
+        renderTranscript();
+      }
+      renderStatus();
+      updateSendState();
+      window.setTimeout(() => refreshBootstrap({ quiet: true }), 350);
+      break;
+    case "compaction_start":
+      showToast(`compacting context${record.reason ? ` · ${record.reason}` : ""}`, "info");
+      break;
+    case "compaction_end":
+      if (record.errorMessage) showToast(`compaction failed: ${record.errorMessage}`, "error");
+      else showToast(record.aborted ? "compaction aborted" : "context compacted", record.aborted ? "warning" : "success");
+      refreshBootstrap({ quiet: true });
+      break;
+    case "auto_retry_start":
+      showToast(`retrying ${record.attempt}/${record.maxAttempts} · ${oneLine(record.errorMessage, 80)}`, "warning");
+      break;
+    case "auto_retry_end":
+      if (record.success === false && record.finalError) showToast(record.finalError, "error");
+      break;
+    case "extension_error":
+      showToast(oneLine(record.error, 160), "error");
+      break;
+    case "dialog": {
+      const dialog = normalizeDialog(record.request || record);
+      if (!S.dialogs.some((item) => item.id === dialog.id)) S.dialogs.push(dialog);
+      queueDialogs();
+      break;
+    }
+    case "dialog_resolved":
+      S.dialogs = S.dialogs.filter((item) => item.id !== record.id);
+      if (S.activeDialog === record.id) {
+        S.activeDialog = null;
+        closeSheet();
+        window.setTimeout(queueDialogs, 220);
+      }
+      break;
+    case "extension_ui_request":
+      handleExtensionUI(record);
+      break;
+    case "session_info":
+      break;
+    default:
+      break;
+  }
+}
+
+function handleExtensionUI(record) {
+  if (["select", "confirm", "input", "editor"].includes(record.method)) {
+    const dialog = normalizeDialog(record);
+    if (!S.dialogs.some((item) => item.id === dialog.id)) S.dialogs.push(dialog);
+    queueDialogs();
+    return;
+  }
+  if (record.method === "notify") {
+    showToast(oneLine(record.message, 240), record.notifyType || "info", 4000, "notify");
+  } else if (record.method === "set_editor_text") {
+    input.value = plainText(record.text);
+    autosize();
+    updateSendState();
+  } else if (record.method === "setStatus") {
+    const text = oneLine(record.statusText, 80);
+    if (text) S.extStatus.set(record.statusKey || "ext", text);
+    else S.extStatus.delete(record.statusKey || "ext");
+    renderStatus();
+  } else if (record.method === "setTitle") {
+    document.title = oneLine(record.title, 120) || "pi mobile";
+  }
+}
+
+function handleMessageUpdate(record) {
+  const event = record.assistantMessageEvent;
+  if (!event) return;
+  if (!S.live) {
+    S.live = { role: "assistant", content: [], timestamp: Date.now() };
+    syncLive();
+  }
+  const content = S.live.content;
+  const index = Number(event.contentIndex ?? 0);
+
+  switch (event.type) {
+    case "start":
+      S.live.content = [];
+      break;
+    case "text_start":
+      content[index] = { type: "text", text: "" };
+      break;
+    case "text_delta": {
+      const block = content[index];
+      if (!block || block.type !== "text") content[index] = { type: "text", text: event.delta || "" };
+      else block.text += event.delta || "";
+      break;
+    }
+    case "text_end":
+      content[index] = { type: "text", text: event.content || "" };
+      break;
+    case "thinking_start":
+      content[index] = { type: "thinking", thinking: "" };
+      break;
+    case "thinking_delta": {
+      const block = content[index];
+      if (!block || block.type !== "thinking") content[index] = { type: "thinking", thinking: event.delta || "" };
+      else block.thinking += event.delta || "";
+      break;
+    }
+    case "thinking_end":
+      content[index] = { type: "thinking", thinking: event.content || "" };
+      break;
+    case "toolcall_start":
+      content[index] = {
+        type: "toolCall",
+        id: event.id || `call-${index}`,
+        name: event.toolName || "tool",
+        arguments: {},
+        _raw: "",
+        _streaming: true,
+      };
+      break;
+    case "toolcall_delta": {
+      const block = content[index];
+      if (block && block.type === "toolCall") {
+        block._raw = (block._raw || "") + (event.delta || "");
+      }
+      break;
+    }
+    case "toolcall_end":
+      content[index] = { ...(event.toolCall || {}), _streaming: false };
+      break;
+    default:
+      break;
+  }
+
+  if (record.usage) S.live.usage = record.usage;
+  S.streaming = true;
+  scheduleLive();
+}
+
+function messageKey(message) {
+  if (!message || !message.role) return "";
+  return `${message.role}:${message.timestamp ?? ""}:${message.model ?? ""}:${message.stopReason ?? ""}`;
+}
+
+function handleMessageEnd(message) {
+  if (!message || !message.role || message.role === "system") return;
+  // Bootstrap snapshots lastSeq before its reads, so an event in that window is also already
+  // in `messages`; drop the replay instead of appending the same message twice.
+  const key = messageKey(message);
+  if (key && message.timestamp && S.messages.some((item) => messageKey(item) === key)) {
+    if (message.role === "assistant") S.live = null;
+    return;
+  }
+  if (message.role === "assistant") {
+    S.messages.push(message);
+    S.live = null;
+    renderTranscript();
+  } else if (message.role === "user") {
+    const text = messageText(message).trim();
+    const imageCount = messageImages(message).length;
+    const index = S.messages.findIndex(
+      (item) => item._optimistic && messageText(item).trim() === text && messageImages(item).length === imageCount
+    );
+    if (index >= 0) S.messages[index] = message;
+    else S.messages.push(message);
+    renderTranscript();
+  } else if (message.role === "toolResult") {
+    S.messages.push(message);
+    if (!applyToolResult(message)) renderTranscript();
+  } else {
+    S.messages.push(message);
+    renderTranscript();
+  }
+  renderStatus();
+}
+
+// -------------------------------------------------------------- send / stop
+async function sendDraft(behavior) {
+  const text = input.value.trim();
+  const images = S.attachments.map((image) => ({ data: image.data, mimeType: image.mimeType }));
+  // /api/prompt requires a non-empty message; images ride along with text.
+  if (!text) return;
+
+  if (S.mock) {
+    simulateSend(text, images, behavior);
+    return;
+  }
+
+  const payload = { message: text };
+  if (images.length) payload.images = images;
+  if (behavior) payload.behavior = behavior;
+
+  try {
+    const response = await api("POST", "/api/prompt", payload);
+    appendOptimisticUser(text, images);
+    clearDraft();
+    scrollToBottom(true);
+    if (response?.disposition && !["started", "handled"].includes(response.disposition)) {
+      showToast(`queued · ${response.disposition}`, "info");
+    }
+  } catch (error) {
+    if (error.status === 409) {
+      openConflictSheet();
+      return;
+    }
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    showToast(error.message || "could not send", "error");
+  }
+}
+
+function appendOptimisticUser(text, images) {
+  const lastUser = [...S.messages].reverse().find((message) => message.role === "user" && !message._optimistic);
+  const already =
+    lastUser && messageText(lastUser).trim() === text && messageImages(lastUser).length === images.length;
+  if (already) return;
+  const content = [];
+  if (text) content.push({ type: "text", text });
+  for (const image of images) content.push({ type: "image", data: image.data, mimeType: image.mimeType });
+  S.messages.push({ role: "user", content, timestamp: Date.now(), _optimistic: true });
+  renderTranscript();
+}
+
+function simulateSend(text, images, behavior) {
+  if (S.streaming && !behavior) {
+    openConflictSheet();
+    return;
+  }
+  const content = [];
+  if (text) content.push({ type: "text", text });
+  for (const image of images) content.push({ type: "image", ...image });
+  S.messages.push({ role: "user", content, timestamp: Date.now(), _optimistic: true });
+  clearDraft();
+  renderTranscript();
+  scrollToBottom(true);
+}
+
+function clearDraft() {
+  input.value = "";
+  for (const image of S.attachments) {
+    if (image.url) URL.revokeObjectURL(image.url);
+  }
+  S.attachments = [];
+  renderAttachments();
+  autosize();
+  updateSendState();
+  closePalette();
+  input.focus({ preventScroll: true });
+}
+
+async function abortRun() {
+  if (S.mock) {
+    S.streaming = false;
+    S.live = null;
+    renderTranscript();
+    renderStatus();
+    updateSendState();
+    return;
+  }
+  try {
+    await api("POST", "/api/abort");
+  } catch (error) {
+    showToast(error.message || "abort failed", "error");
+  }
+}
+
+function openConflictSheet() {
+  openSheet({
+    title: "pi is still working",
+    subtitle: "Your message was not sent. Choose how it should be delivered.",
+    body: h(
+      "div",
+      { class: "sheet-note" },
+      "Follow up queues the message until pi settles. Steer interrupts the current turn and applies it immediately."
+    ),
+    actions: [
+      {
+        label: "Follow up",
+        class: "btn btn-primary",
+        onClick: () => {
+          closeSheet();
+          sendDraft("followUp");
+        },
+      },
+      {
+        label: "Steer",
+        class: "btn",
+        onClick: () => {
+          closeSheet();
+          sendDraft("steer");
+        },
+      },
+    ],
+  });
+}
+
+function updateSendState() {
+  sendBtn.disabled = input.value.trim().length === 0;
+  sendBtn.hidden = S.streaming;
+  stopBtn.hidden = !S.streaming;
+}
+
+function autosize() {
+  input.style.height = "auto";
+  const style = getComputedStyle(input);
+  const lineHeight = Number.parseFloat(style.lineHeight) || 23;
+  const max = lineHeight * 6 + 16;
+  const height = Math.min(input.scrollHeight, max);
+  input.style.height = `${height}px`;
+  input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
+}
+
+function onComposerKey(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+
+  if (S.palette.open) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      movePalette(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (event.key === "Enter" || event.key === "Tab") {
+      event.preventDefault();
+      const active = S.palette.items[S.palette.active];
+      if (active) insertCommand(active.command.name);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+      return;
+    }
+  }
+
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
+}
+
+// --------------------------------------------------------------- palette
+const SOURCE_GROUPS = { skill: "Skills", prompt: "Prompts", extension: "Extensions" };
+const SOURCE_ORDER = ["skill", "prompt", "extension"];
+
+function fuzzyScore(query, text) {
+  if (!query) return 0;
+  const q = query.toLowerCase();
+  const t = text.toLowerCase();
+  let qi = 0;
+  let score = 0;
+  let streak = 0;
+  let last = -2;
+  for (let i = 0; i < t.length && qi < q.length; i++) {
+    if (t[i] !== q[qi]) continue;
+    score += 1;
+    if (i === last + 1) {
+      streak += 1;
+      score += streak;
+    } else {
+      streak = 0;
+    }
+    if (i === 0 || /[\s:/\-_.]/.test(t[i - 1])) score += 3;
+    last = i;
+    qi++;
+  }
+  return qi === q.length ? score : -1;
+}
+
+function filteredCommands(query) {
+  const seen = new Set();
+  const groups = new Map(SOURCE_ORDER.map((source) => [source, []]));
+  for (const command of S.commands) {
+    if (!command || !command.name) continue;
+    const key = `${command.source}:${command.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const source = SOURCE_GROUPS[command.source] ? command.source : "extension";
+    const nameScore = fuzzyScore(query, command.name);
+    const descScore = fuzzyScore(query, command.description || "");
+    const score = Math.max(nameScore * 2, descScore, query ? -1 : 0);
+    if (score < 0) continue;
+    groups.get(source).push({ command, score });
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => (b.score - a.score) || a.command.name.localeCompare(b.command.name));
+  }
+  return groups;
+}
+
+function updatePaletteFromInput() {
+  const value = input.value;
+  const match = value.match(/^\/([^\s]*)$/);
+  if (!match) {
+    closePalette();
+    return;
+  }
+  openPalette(match[1]);
+}
+
+function openPalette(query) {
+  S.palette.query = query;
+  renderPalette();
+  S.palette.open = true;
+  paletteEl.hidden = false;
+  app.classList.add("palette-open");
+}
+
+function closePalette() {
+  if (!S.palette.open) return;
+  S.palette.open = false;
+  paletteEl.hidden = true;
+  app.classList.remove("palette-open");
+  paletteEl.textContent = "";
+}
+
+function renderPalette() {
+  const groups = filteredCommands(S.palette.query);
+  const flat = [];
+  for (const source of SOURCE_ORDER) {
+    for (const item of groups.get(source)) flat.push(item);
+  }
+  S.palette.items = flat;
+  S.palette.active = clamp(S.palette.active, 0, Math.max(0, flat.length - 1));
+  if (flat.length === 0) S.palette.active = 0;
+
+  paletteEl.textContent = "";
+  paletteEl.append(
+    h(
+      "div",
+      { class: "pal-head" },
+      h("span", { text: S.palette.query ? `match · ${S.palette.query}` : "all commands" }),
+      h("b", { text: String(flat.length) })
+    )
+  );
+
+  const scroll = h("div", { class: "pal-scroll" });
+  if (flat.length === 0) {
+    scroll.append(h("div", { class: "pal-empty", text: "No commands match. Keep typing, or delete the slash." }));
+  } else {
+    let index = 0;
+    for (const source of SOURCE_ORDER) {
+      const items = groups.get(source);
+      if (!items.length) continue;
+      scroll.append(h("div", { class: "pal-group", text: SOURCE_GROUPS[source] }));
+      for (const item of items) {
+        const position = index++;
+        const row = h(
+          "button",
+          {
+            class: "pal-row",
+            type: "button",
+            role: "option",
+            "aria-selected": String(position === S.palette.active),
+            dataset: { active: position === S.palette.active ? "true" : "false", index: position },
+          },
+          h("span", { class: "pal-name", text: `/${item.command.name}` }),
+          h("span", { class: "pal-desc", text: item.command.description || "" })
+        );
+        row.addEventListener("click", () => insertCommand(item.command.name));
+        scroll.append(row);
+      }
+    }
+  }
+  paletteEl.append(
+    scroll,
+    h(
+      "div",
+      { class: "pal-foot" },
+      h("span", {}, h("kbd", {}, "↑"), h("kbd", {}, "↓"), " move"),
+      h("span", {}, h("kbd", {}, "⏎"), " insert"),
+      h("span", {}, h("kbd", {}, "esc"), " close")
+    )
+  );
+  scrollActivePaletteRow();
+}
+
+function movePalette(delta) {
+  if (!S.palette.items.length) return;
+  S.palette.active = (S.palette.active + delta + S.palette.items.length) % S.palette.items.length;
+  for (const row of paletteEl.querySelectorAll(".pal-row")) {
+    const active = Number(row.dataset.index) === S.palette.active;
+    row.dataset.active = active ? "true" : "false";
+    row.setAttribute("aria-selected", String(active));
+  }
+  scrollActivePaletteRow();
+}
+
+function scrollActivePaletteRow() {
+  const row = paletteEl.querySelector('.pal-row[data-active="true"]');
+  if (row) row.scrollIntoView({ block: "nearest" });
+}
+
+function insertCommand(name) {
+  input.value = `/${name} `;
+  input.focus({ preventScroll: true });
+  closePalette();
+  autosize();
+  updateSendState();
+}
+
+// ---------------------------------------------------------------- composing
+function syncViewport() {
+  const viewport = window.visualViewport;
+  const root = document.documentElement;
+  if (!viewport) return;
+  const focused = document.activeElement === input || Boolean(sheetRoot.querySelector("input:focus, textarea:focus"));
+  const shrunk = viewport.height < window.innerHeight - 120;
+  if (focused || shrunk) {
+    root.style.setProperty("--app-h", `${Math.round(viewport.height)}px`);
+    root.style.setProperty("--app-top", `${Math.round(viewport.offsetTop)}px`);
+  } else {
+    root.style.removeProperty("--app-h");
+    root.style.removeProperty("--app-top");
+  }
+}
+
+function initViewportTracking() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  viewport.addEventListener("resize", syncViewport);
+  viewport.addEventListener("scroll", syncViewport);
+  syncViewport();
+}
+
+function initDockTracking() {
+  const dock = $("dock");
+  const observer = new ResizeObserver(() => {
+    app.style.setProperty("--dock-h", `${Math.round(dock.offsetHeight)}px`);
+  });
+  observer.observe(dock);
+  app.style.setProperty("--dock-h", `${Math.round(dock.offsetHeight)}px`);
+}
+
+function scrollToBottom(force) {
+  if (!force && !S.nearBottom) return;
+  requestAnimationFrame(() => {
+    transcript.scrollTop = transcript.scrollHeight;
+  });
+}
+
+// ------------------------------------------------------------------ images
+const MAX_IMAGE_DIMENSION = 1568;
+const JPEG_QUALITY = 0.82;
+const MAX_ATTACHMENTS = 6;
+
+let cameraInput = null;
+let libraryInput = null;
+
+function initFileInputs() {
+  cameraInput = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true });
+  libraryInput = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  document.body.append(cameraInput, libraryInput);
+  for (const element of [cameraInput, libraryInput]) {
+    element.addEventListener("change", () => {
+      if (element.files && element.files.length) addFiles(element.files);
+      element.value = "";
+    });
+  }
+}
+
+function openAttachSheet() {
+  const camera = h(
+    "button",
+    { class: "row", type: "button" },
+    h("span", { class: "row-icon", html: ICONS.camera }),
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Camera" }), h("span", { class: "row-sub", text: "Take a photo" }))
+  );
+  camera.addEventListener("click", () => {
+    closeSheet();
+    cameraInput.click();
+  });
+  const library = h(
+    "button",
+    { class: "row", type: "button" },
+    h("span", { class: "row-icon", html: ICONS.image }),
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Photo library" }), h("span", { class: "row-sub", text: "Choose from this device" }))
+  );
+  library.addEventListener("click", () => {
+    closeSheet();
+    libraryInput.click();
+  });
+  openSheet({
+    title: "Attach image",
+    subtitle: "Resized to 1568px JPEG before it leaves the phone.",
+    body: [
+      camera,
+      library,
+      h("div", { class: "sheet-note", text: "You can also paste or drop an image anywhere in the app." }),
+    ],
+  });
+}
+
+function onPaste(event) {
+  if (S.sheet) return;
+  const items = Array.from(event.clipboardData?.items || []);
+  const files = items
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (files.length) {
+    event.preventDefault();
+    addFiles(files);
+  }
+}
+
+function initDragDrop() {
+  let depth = 0;
+  const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+  const clear = () => {
+    depth = 0;
+    app.classList.remove("dropping");
+  };
+  window.addEventListener("dragenter", (event) => {
+    if (S.sheet || !hasFiles(event)) return;
+    event.preventDefault();
+    depth += 1;
+    app.classList.add("dropping");
+  });
+  window.addEventListener("dragover", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (S.sheet) return;
+  });
+  window.addEventListener("dragleave", () => {
+    depth = Math.max(0, depth - 1);
+    if (!depth) clear();
+  });
+  window.addEventListener("dragend", clear);
+  window.addEventListener("blur", clear);
+  window.addEventListener("drop", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (S.sheet) return;
+    clear();
+    addFiles(event.dataTransfer.files);
+  });
+}
+
+async function addFiles(fileList) {
+  const files = Array.from(fileList).filter((file) => file.type.startsWith("image/"));
+  if (!files.length) return;
+  const room = MAX_ATTACHMENTS - S.attachments.length;
+  if (room <= 0) {
+    showToast(`At most ${MAX_ATTACHMENTS} images per message.`, "warning");
+    return;
+  }
+  if (files.length > room) showToast(`Only ${room} more image${room === 1 ? "" : "s"} fit in this message.`, "warning");
+  for (const file of files.slice(0, room)) {
+    try {
+      const prepared = await prepareImage(file);
+      S.attachments.push(prepared);
+      renderAttachments();
+      updateSendState();
+    } catch (error) {
+      showToast(error.message || "could not read image", "error");
+    }
+  }
+}
+
+async function prepareImage(file) {
+  const bitmap = await loadBitmap(file);
+  const width = bitmap.width || bitmap.naturalWidth;
+  const height = bitmap.height || bitmap.naturalHeight;
+  const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(width, height));
+  const targetWidth = Math.max(1, Math.round(width * scale));
+  const targetHeight = Math.max(1, Math.round(height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("canvas unavailable");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, targetWidth, targetHeight);
+  context.imageSmoothingQuality = "high";
+  context.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+  if (typeof bitmap.close === "function") bitmap.close();
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY));
+  if (!blob) throw new Error("could not encode image");
+  const data = await blobToBase64(blob);
+  return {
+    data,
+    mimeType: "image/jpeg",
+    url: URL.createObjectURL(blob),
+    width: targetWidth,
+    height: targetHeight,
+  };
+}
+
+function loadBitmap(file) {
+  if (typeof createImageBitmap === "function") {
+    return createImageBitmap(file, { imageOrientation: "from-image" }).catch(() => loadImageElement(file));
+  }
+  return loadImageElement(file);
+}
+
+function loadImageElement(file) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const url = URL.createObjectURL(file);
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(image);
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("could not decode image"));
+    };
+    image.src = url;
+  });
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      resolve(result.slice(result.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(new Error("could not read image"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function renderAttachments() {
+  attachList.textContent = "";
+  attachList.hidden = S.attachments.length === 0;
+  S.attachments.forEach((image, index) => {
+    const remove = h("button", { class: "attach-remove", type: "button", "aria-label": "Remove image" }, "×");
+    remove.addEventListener("click", () => {
+      URL.revokeObjectURL(image.url);
+      S.attachments.splice(index, 1);
+      renderAttachments();
+      updateSendState();
+    });
+    attachList.append(
+      h(
+        "div",
+        { class: "attach-thumb" },
+        h("img", { src: image.url, alt: `Attachment ${index + 1}` }),
+        remove
+      )
+    );
+  });
+}
+
+function renderQueue() {
+  const rows = [];
+  const add = (kind, label, items) => {
+    for (const item of items || []) {
+      const text = typeof item === "string" ? item : item?.message || item?.text || "";
+      if (!text) continue;
+      rows.push(h("div", { class: "qrow", dataset: { kind } }, h("b", {}, label), h("span", {}, oneLine(text, 220))));
+    }
+  };
+  add("steer", "steer", S.queue.steering);
+  add("follow-up", "follow-up", S.queue.followUp);
+  queueList.textContent = "";
+  queueList.hidden = rows.length === 0;
+  for (const row of rows) queueList.append(row);
+}
+
+// ---------------------------------------------------------------- clipboard
+async function copyText(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    const area = h("textarea", { style: "position:fixed;top:-1000px;opacity:0" });
+    area.value = value;
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  }
+}
+
+function flashLabel(button, label) {
+  const original = button.textContent;
+  button.dataset.copied = "true";
+  button.textContent = label;
+  window.setTimeout(() => {
+    button.dataset.copied = "false";
+    button.textContent = original;
+  }, 1300);
+}
+
+function onTranscriptClick(event) {
+  const copy = event.target.closest(".code-copy");
+  if (copy) {
+    const code = copy.closest(".codeblock")?.querySelector("pre.code code")?.textContent || "";
+    copyText(code).then((ok) => ok && flashLabel(copy, "copied"));
+    return;
+  }
+}
+
+function openViewer(src) {
+  viewerImg.src = src;
+  viewer.hidden = false;
+  $("viewerClose").focus({ preventScroll: true });
+}
+
+function closeViewer() {
+  viewer.hidden = true;
+  viewerImg.removeAttribute("src");
+}
+
+// ------------------------------------------------------------------ sheets
+function trapSheetFocus(event) {
+  if (event.key !== "Tab") return;
+  const sheet = event.currentTarget;
+  const focusables = [...sheet.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select, [tabindex]:not([tabindex="-1"])')]
+    .filter((element) => element.offsetParent !== null);
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function closeSheet() {
+  const root = sheetRoot;
+  const current = S.sheet;
+  S.sheet = null;
+  S.sheetGen += 1;
+  const generation = S.sheetGen;
+  if (!root.childElementCount) return;
+  root.classList.remove("open");
+  window.setTimeout(() => {
+    if (generation === S.sheetGen && !S.sheet) root.textContent = "";
+  }, 200);
+  if (current?.previous && typeof current.previous.focus === "function") {
+    try {
+      current.previous.focus({ preventScroll: true });
+    } catch {
+      /* element gone */
+    }
+  }
+  window.setTimeout(queueDialogs, 230);
+}
+
+function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
+  closeSheet();
+  const root = sheetRoot;
+  root.textContent = "";
+  root.classList.remove("open");
+
+  const headings = h("div", { class: "sheet-headings" });
+  if (kicker) headings.append(h("div", { class: "dialog-kicker", text: kicker }));
+  headings.append(h("h2", { class: "sheet-title", id: "sheetTitle", text: title }));
+  if (subtitle) headings.append(h("p", { class: "sheet-sub", text: subtitle }));
+
+  const head = h("div", { class: "sheet-head" }, headings);
+  let closeBtn = null;
+  if (!dialog) {
+    closeBtn = h("button", { class: "sheet-close", type: "button", "aria-label": "Close" }, h("span", { html: ICONS.x }));
+    head.append(closeBtn);
+  }
+
+  const bodyEl = h("div", { class: "sheet-body" });
+  if (body) appendAll(bodyEl, [body]);
+
+  const sheet = h("section", {
+    class: dialog ? "sheet sheet-dialog" : "sheet",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-labelledby": "sheetTitle",
+  });
+  if (!dialog) sheet.append(h("div", { class: "sheet-grip" }));
+  sheet.append(head);
+  if (body) sheet.append(bodyEl);
+
+  if (actions && actions.length) {
+    const row = h("div", { class: "sheet-actions" });
+    for (const action of actions) {
+      const button = h("button", { class: action.class || "btn", type: "button", disabled: action.disabled }, action.label);
+      button.addEventListener("click", () => action.onClick?.());
+      row.append(button);
+    }
+    sheet.append(row);
+  }
+
+  const scrim = h("div", { class: "scrim" });
+  if (!dialog) scrim.addEventListener("click", closeSheet);
+
+  root.append(scrim, sheet);
+  const previous = document.activeElement;
+  const state = { sheet, body: bodyEl, close: closeSheet, previous, dialog };
+  S.sheet = state;
+
+  if (closeBtn) closeBtn.addEventListener("click", closeSheet);
+  sheet.addEventListener("keydown", trapSheetFocus);
+
+  requestAnimationFrame(() => {
+    if (S.sheet === state) root.classList.add("open");
+  });
+
+  const focusTarget =
+    sheet.querySelector("[data-autofocus]") ||
+    sheet.querySelector(".field") ||
+    (dialog ? sheet.querySelector(".sheet-actions .btn:not(.btn-primary)") : null) ||
+    sheet.querySelector(".sheet-actions .btn-primary") ||
+    closeBtn ||
+    sheet;
+  window.setTimeout(() => {
+    if (S.sheet === state && focusTarget && typeof focusTarget.focus === "function") {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, 40);
+
+  return state;
+}
+
+function sheetLoading(text = "loading…") {
+  return h("div", { class: "sheet-loading", text });
+}
+
+// -------------------------------------------------------------- pickers
+function openModelSheet() {
+  const current = currentModel();
+  const body = h("div");
+  if (!S.models.length) body.append(h("div", { class: "sheet-note", text: "No models were reported by pi." }));
+  const byProvider = new Map();
+  for (const model of S.models) {
+    const provider = model.provider || "models";
+    if (!byProvider.has(provider)) byProvider.set(provider, []);
+    byProvider.get(provider).push(model);
+  }
+  for (const [provider, models] of byProvider) {
+    body.append(h("div", { class: "sheet-section", text: provider }));
+    for (const model of models) {
+      const id = model.id || model.modelId;
+      const selected = current && current.provider === model.provider && (current.id || current.modelId) === id;
+      const row = h(
+        "button",
+        { class: "row", type: "button", "aria-selected": String(Boolean(selected)) },
+        h("span", { class: "row-main" },
+          h("span", { class: "row-title", text: model.name || id }),
+          h("span", { class: "row-sub", text: `${model.provider}/${id}${model.contextWindow ? ` · ${formatTokens(model.contextWindow)} ctx` : ""}` })
+        ),
+        h("span", { class: "row-check", html: ICONS.check })
+      );
+      row.addEventListener("click", async () => {
+        try {
+          const response = await api("POST", "/api/model", { provider: model.provider, modelId: id });
+          S.state.model = response?.model || model;
+          renderHeader();
+          renderStatus();
+          closeSheet();
+          showToast(`model · ${model.name || id}`, "success");
+          // The context window and thinking levels belong to the new model.
+          window.setTimeout(() => refreshBootstrap({ quiet: true }), 250);
+        } catch (error) {
+          showToast(error.message || "could not switch model", "error");
+        }
+      });
+      body.append(row);
+    }
+  }
+  openSheet({ title: "Model", subtitle: "Applies to the next turn.", body });
+}
+
+function openThinkingSheet() {
+  const levels = S.thinkingLevels.length ? S.thinkingLevels : ["off", "low", "medium", "high"];
+  const current = S.state.thinkingLevel;
+  const body = h("div");
+  for (const level of levels) {
+    const row = h(
+      "button",
+      { class: "row", type: "button", "aria-selected": String(level === current) },
+      h("span", { class: "row-main" }, h("span", { class: "row-title", text: level })),
+      h("span", { class: "row-check", html: ICONS.check })
+    );
+    row.addEventListener("click", async () => {
+      try {
+        const response = await api("POST", "/api/thinking", { level });
+        S.state.thinkingLevel = response?.level || level;
+        renderStatus();
+        closeSheet();
+      } catch (error) {
+        showToast(error.message || "could not set thinking level", "error");
+      }
+    });
+    body.append(row);
+  }
+  openSheet({ title: "Thinking", subtitle: "How long pi may reason before answering.", body });
+}
+
+function openContextSheet() {
+  const usage = S.stats.contextUsage || {};
+  const pct = contextPercent();
+  const tokens = S.stats.tokens || {};
+  const body = h("div");
+  body.append(
+    h("div", { class: "sheet-section", text: "context window" }),
+    h("div", { class: "meter" }, h("span", { style: `width:${pct === null ? 0 : pct}%` })),
+    h(
+      "div",
+      { class: "sheet-note" },
+      pct === null
+        ? "Usage not reported yet."
+        : `${formatTokens(usage.tokens)} of ${formatTokens(usage.contextWindow)} tokens · ${Math.round(pct)}% used`
+    ),
+    h(
+      "dl",
+      { class: "stat-grid" },
+      stat("input", formatTokens(tokens.input)),
+      stat("output", formatTokens(tokens.output)),
+      stat("cache read", formatTokens(tokens.cacheRead)),
+      stat("cost", formatCost(S.stats.cost))
+    )
+  );
+  body.append(h("div", { class: "sheet-section", text: "session" }));
+  body.append(h("div", { class: "sheet-note", text: S.state.sessionFile || workspaceShort() }));
+  openSheet({
+    title: "Context",
+    subtitle: `${modelLabel()} · thinking ${S.state.thinkingLevel || "—"}`,
+    body,
+    actions: [
+      { label: "Close", class: "btn", onClick: closeSheet },
+      { label: "Compact", class: "btn btn-primary", onClick: openCompactSheet },
+    ],
+  });
+}
+
+function stat(label, value) {
+  return h("div", { class: "stat" }, h("dt", { text: label }), h("dd", { text: value }));
+}
+
+function openCompactSheet() {
+  const field = h("textarea", { class: "field", placeholder: "Optional instructions for the summary…", rows: 4 });
+  openSheet({
+    title: "Compact context",
+    subtitle: "Summarize older turns to free up the context window.",
+    body: [h("label", { class: "field-label", text: "instructions" }), field],
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      {
+        label: "Compact",
+        class: "btn btn-primary",
+        onClick: async () => {
+          const instructions = field.value.trim();
+          try {
+            await api("POST", "/api/compact", instructions ? { instructions } : {});
+            closeSheet();
+            showToast("compacting context…", "info");
+          } catch (error) {
+            showToast(error.message || "compaction failed", "error");
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openSessionsSheet() {
+  const state = openSheet({
+    title: "Sessions",
+    subtitle: workspaceShort(),
+    body: sheetLoading("loading sessions…"),
+    actions: [
+      { label: "Close", class: "btn", onClick: closeSheet },
+      { label: "New session", class: "btn btn-primary", onClick: createNewSession },
+    ],
+  });
+  api("GET", "/api/sessions")
+    .then((response) => {
+      if (S.sheet !== state) return;
+      state.body.textContent = "";
+      const sessions = Array.isArray(response?.sessions) ? response.sessions : [];
+      if (!sessions.length) {
+        state.body.append(h("div", { class: "sheet-note", text: "No sessions yet in this workspace." }));
+        return;
+      }
+      for (const session of sessions) {
+        const current = session.path === S.state.sessionFile;
+        const row = h(
+          "button",
+          { class: "row", type: "button", "aria-selected": String(Boolean(current)) },
+          h("span", { class: "row-icon", html: ICONS.switch }),
+          h(
+            "span",
+            { class: "row-main" },
+            h("span", { class: "row-title", text: session.name || basename(session.path).replace(/\.jsonl$/, "") }),
+            h("span", { class: "row-sub", text: [relativeTime(session.mtime), formatBytes(session.size)].filter(Boolean).join(" · ") })
+          ),
+          current ? h("span", { class: "row-badge", text: "current" }) : h("span", { class: "row-check", html: ICONS.check })
+        );
+        row.addEventListener("click", async () => {
+          try {
+            await api("POST", "/api/switch-session", { path: session.path });
+            closeSheet();
+            S.messages = [];
+            S.live = null;
+            S.streaming = false;
+            S.tools.clear();
+            S.openTools.clear();
+            renderAll();
+            await refreshBootstrap({ quiet: true });
+            showToast("session switched", "success");
+          } catch (error) {
+            showToast(error.message || "could not switch session", "error");
+          }
+        });
+        state.body.append(row);
+      }
+    })
+    .catch((error) => {
+      if (S.sheet !== state) return;
+      state.body.textContent = "";
+      state.body.append(h("div", { class: "sheet-note", text: error.message || "could not list sessions" }));
+    });
+}
+
+async function createNewSession() {
+  try {
+    const response = await api("POST", "/api/new-session", {});
+    if (response?.cancelled) {
+      showToast("new session cancelled by an extension", "warning");
+      return;
+    }
+    closeSheet();
+    S.messages = [];
+    S.live = null;
+    S.streaming = false;
+    S.tools.clear();
+    S.openTools.clear();
+    renderAll();
+    await refreshBootstrap({ quiet: true });
+    showToast("new session", "success");
+  } catch (error) {
+    showToast(error.message || "could not create session", "error");
+  }
+}
+
+// ----------------------------------------------------------------- dialogs
+function normalizeDialog(raw) {
+  const source = raw && raw.request ? raw.request : raw || {};
+  return {
+    id: source.id,
+    method: source.method || "confirm",
+    title: source.title || "",
+    message: source.message || "",
+    options: Array.isArray(source.options) ? source.options : [],
+    placeholder: source.placeholder || "",
+    prefill: source.prefill || "",
+  };
+}
+
+function queueDialogs() {
+  if (S.activeDialog || !S.dialogs.length || S.sheet) return;
+  const dialog = S.dialogs[0];
+  openDialog(dialog);
+}
+
+function openDialog(dialog) {
+  closePalette();
+  S.activeDialog = dialog.id;
+  const method = dialog.method;
+  const body = h("div");
+
+  if (method === "confirm") {
+    body.append(h("p", { class: "dialog-msg", text: dialog.message || dialog.title || "Continue?" }));
+  } else if (method === "select") {
+    if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
+    for (const option of dialog.options) {
+      const row = h(
+        "button",
+        { class: "row", type: "button" },
+        h("span", { class: "row-main" }, h("span", { class: "row-title", text: String(option) })),
+        h("span", { class: "row-chev", text: "›", "aria-hidden": "true" })
+      );
+      row.addEventListener("click", () => respondDialog(dialog, { value: option }));
+      body.append(row);
+    }
+  } else if (method === "input") {
+    if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
+    const field = h("textarea", {
+      class: "field field-short",
+      rows: 3,
+      placeholder: dialog.placeholder || dialog.prefill || "",
+      "data-autofocus": "true",
+    });
+    field.value = dialog.prefill || "";
+    field.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        respondDialog(dialog, { value: field.value });
+      }
+    });
+    body.append(h("label", { class: "field-label", text: "response" }), field);
+  } else if (method === "editor") {
+    if (dialog.message) body.append(h("p", { class: "dialog-msg", text: dialog.message }));
+    const field = h("textarea", { class: "field", rows: 7, "data-autofocus": "true" });
+    field.value = dialog.prefill || "";
+    body.append(h("label", { class: "field-label", text: "editor" }), field);
+  } else {
+    body.append(h("p", { class: "dialog-msg", text: dialog.message || `Unsupported dialog: ${method}` }));
+  }
+
+  let actions;
+  if (method === "confirm") {
+    actions = [
+      { label: "Cancel", class: "btn", onClick: () => respondDialog(dialog, { confirmed: false }) },
+      { label: "Confirm", class: "btn btn-primary", onClick: () => respondDialog(dialog, { confirmed: true }) },
+    ];
+  } else if (method === "select") {
+    actions = [{ label: "Cancel", class: "btn", onClick: () => respondDialog(dialog, { cancelled: true }) }];
+  } else if (method === "input" || method === "editor") {
+    actions = [
+      { label: "Cancel", class: "btn", onClick: () => respondDialog(dialog, { cancelled: true }) },
+      {
+        label: "Submit",
+        class: "btn btn-primary",
+        onClick: () => {
+          const field = body.querySelector(".field");
+          respondDialog(dialog, { value: field ? field.value : "" });
+        },
+      },
+    ];
+  } else {
+    actions = [{ label: "Dismiss", class: "btn", onClick: () => respondDialog(dialog, { cancelled: true }) }];
+  }
+
+  openSheet({
+    dialog: true,
+    kicker: `extension · ${method}`,
+    title: dialog.title || "Extension request",
+    body,
+    actions,
+  });
+}
+
+async function respondDialog(dialog, payload) {
+  if (!S.mock) {
+    try {
+      await api("POST", "/api/dialog", { id: dialog.id, ...payload });
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        // The dialog no longer exists (server restart, timeout, or another client answered it).
+        // Drop the sheet: its buttons would hit the same failing endpoint forever.
+        showToast(error.message || "dialog is no longer available", "warning");
+        S.dialogs = S.dialogs.filter((item) => item.id !== dialog.id);
+        S.activeDialog = null;
+        closeSheet();
+        window.setTimeout(queueDialogs, 220);
+        return;
+      }
+      showToast(error.message || "could not answer the dialog", "error");
+      return;
+    }
+  }
+  S.dialogs = S.dialogs.filter((item) => item.id !== dialog.id);
+  S.activeDialog = null;
+  closeSheet();
+  window.setTimeout(queueDialogs, 220);
+}
+
+// ------------------------------------------------------------------- toasts
+function showToast(message, type = "info", ttl = 4000, tag = "") {
+  if (!message) return;
+  while (toastsEl.childElementCount >= 3) toastsEl.firstElementChild.remove();
+  const label = tag || (type === "error" ? "error" : type === "success" ? "ok" : type === "warning" ? "notify" : "note");
+  const toast = h(
+    "div",
+    { class: "toast", dataset: { type }, role: "status" },
+    h("span", { class: "toast-tag", text: label }),
+    h("span", { text: message })
+  );
+  toast.addEventListener("click", () => toast.remove());
+  toastsEl.append(toast);
+  window.setTimeout(() => toast.remove(), ttl);
+}
+
+// ------------------------------------------------------------------ banner
+function showBanner(text) {
+  bannerText.textContent = text;
+  banner.hidden = false;
+}
+
+function hideBanner() {
+  banner.hidden = true;
+}
+
+// ------------------------------------------------------------- global keys
+function onGlobalKey(event) {
+  if (event.key !== "Escape") return;
+  if (!viewer.hidden) {
+    closeViewer();
+    return;
+  }
+  if (S.palette.open) {
+    closePalette();
+    return;
+  }
+  if (S.sheet) {
+    if (S.sheet.dialog) {
+      const dialog = S.dialogs.find((item) => item.id === S.activeDialog);
+      if (dialog) respondDialog(dialog, dialog.method === "confirm" ? { confirmed: false } : { cancelled: true });
+    } else {
+      closeSheet();
+    }
+  }
+}
+
+// -------------------------------------------------------------------- login
+function showLogin() {
+  if (S.loginShown) return;
+  S.loginShown = true;
+  const field = h("input", {
+    class: "field",
+    type: "password",
+    placeholder: "token",
+    autocomplete: "current-password",
+    "data-autofocus": "true",
+  });
+  const errorEl = h("p", { class: "field-error", role: "alert", hidden: true });
+  const submit = async () => {
+    const token = field.value.trim();
+    if (!token) return;
+    errorEl.hidden = true;
+    try {
+      await api("POST", "/api/login", { token });
+      S.loginShown = false;
+      closeSheet();
+      start();
+    } catch (error) {
+      errorEl.textContent = error.status === 401 ? "invalid token" : error.message || "sign in failed";
+      errorEl.hidden = false;
+      field.focus();
+    }
+  };
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submit();
+    }
+  });
+  openSheet({
+    dialog: true,
+    kicker: "auth",
+    title: "Sign in",
+    subtitle: "Paste the token from ~/.pi-mobile/token.",
+    body: [field, errorEl],
+    actions: [{ label: "Sign in", class: "btn btn-primary", onClick: submit }],
+  });
+}
+
+// ------------------------------------------------------------- service work
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
+  const register = () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  };
+  if (document.readyState === "complete") register();
+  else window.addEventListener("load", register, { once: true });
+}
+
+// --------------------------------------------------------------------- mock
+function mockPhoto(from, to, sun = true) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1200;
+  canvas.height = 800;
+  const context = canvas.getContext("2d");
+  const gradient = context.createLinearGradient(0, 0, 1200, 800);
+  gradient.addColorStop(0, from);
+  gradient.addColorStop(1, to);
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 1200, 800);
+  if (sun) {
+    context.fillStyle = "rgba(255, 231, 184, .5)";
+    context.beginPath();
+    context.arc(860, 240, 118, 0, Math.PI * 2);
+    context.fill();
+  }
+  context.fillStyle = "rgba(9, 11, 14, .62)";
+  context.beginPath();
+  context.moveTo(0, 800);
+  context.lineTo(0, 560);
+  context.lineTo(250, 330);
+  context.lineTo(520, 610);
+  context.lineTo(780, 410);
+  context.lineTo(1200, 760);
+  context.lineTo(1200, 800);
+  context.closePath();
+  context.fill();
+  context.strokeStyle = "rgba(255, 255, 255, .08)";
+  context.lineWidth = 1;
+  for (let y = 80; y < 800; y += 80) {
+    context.beginPath();
+    context.moveTo(0, y);
+    context.lineTo(1200, y);
+    context.stroke();
+  }
+  return canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
+}
+
+function mockDialog(method) {
+  const base = { id: `mock-dialog-${method}`, method };
+  if (method === "confirm") {
+    return { ...base, title: "Run the full suite?", message: "This executes 84 tests across three packages." };
+  }
+  if (method === "input") {
+    return { ...base, title: "Name this session", message: "The name appears in the session switcher.", placeholder: "watcher flake" };
+  }
+  if (method === "editor") {
+    return { ...base, title: "Edit the instructions", message: "These are sent as the next prompt.", prefill: "Prefer minimal diffs.\nKeep the watcher tests under 100ms." };
+  }
+  return {
+    ...base,
+    method: "select",
+    title: "Which suite should the fix cover?",
+    message: "The rerun loop can target the watcher test only, or the whole suite.",
+    options: ["watcher.test.ts", "all tests", "ask me later"],
+  };
+}
+
+function initMock() {
+  const now = Date.now();
+  const photoA = mockPhoto("#3b2f4a", "#c98a3f");
+  const photoB = mockPhoto("#1b2d3a", "#5f8fa8", false);
+
+  S.state = {
+    model: { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4", contextWindow: 200000 },
+    thinkingLevel: "medium",
+    isStreaming: true,
+    sessionName: "watcher flake",
+    sessionFile: "/home/matifema/.pi-mobile/sessions/pi-mobile/watcher-flake.jsonl",
+    sessionId: "mock-session",
+    messageCount: 9,
+  };
+  S.stats = {
+    tokens: { input: 41200, output: 8300, cacheRead: 21000, cacheWrite: 0, totalTokens: 49500 },
+    cost: 0.42,
+    contextUsage: { tokens: 60000, contextWindow: 200000, percent: 30 },
+  };
+  S.workspace = "/home/matifema/pi-mobile";
+  S.thinkingLevels = ["off", "minimal", "low", "medium", "high"];
+  S.models = [
+    { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4", contextWindow: 200000 },
+    { provider: "anthropic", id: "claude-opus-4", name: "Opus 4", contextWindow: 200000 },
+    { provider: "openai", id: "gpt-5-codex", name: "GPT-5 Codex", contextWindow: 272000 },
+    { provider: "deepseek", id: "deepseek-chat", name: "DeepSeek Chat", contextWindow: 64000 },
+  ];
+  S.commands = [
+    { name: "skill:pptx", description: "Build an editable deck from notes", source: "skill" },
+    { name: "skill:dataviz", description: "Recommend a chart for a dataset", source: "skill" },
+    { name: "fix-tests", description: "Reproduce failing tests, then patch the code", source: "prompt" },
+    { name: "review", description: "Review the current diff for bugs", source: "prompt" },
+    { name: "deploy", description: "Ship the current branch to staging", source: "extension" },
+    { name: "trace", description: "Attach the session trace to the next message", source: "extension" },
+  ];
+  S.queue = { steering: [], followUp: ["also check whether the retry path leaves the temp dir behind"] };
+  S.extStatus.set("build", "3 runs queued");
+  S.streaming = true;
+
+  S.tools.set("call_bash_1", {
+    status: "done",
+    output: "$ bun test test/watcher.test.ts --rerun 5\n\n✓ watcher › ignores temp dirs (12ms)\n✓ watcher › debounces rapid writes (31ms)\n✗ watcher › survives cleanup race (run 4)\n  error: EBUSY: resource busy or locked, unlink 'tmp/watcher-144'\n\n4 passed, 1 failed",
+    images: [],
+    durationMs: 1240,
+  });
+  S.tools.set("call_grep_2", {
+    status: "error",
+    output: "No matches found for /setTimeout\\(.*3000/ in src/ or test/.\n\nChecked 84 files in 96ms.",
+    images: [],
+    durationMs: 96,
+  });
+  S.tools.set("call_bash_3", {
+    status: "running",
+    output: "run 1 …\n✓ watcher › ignores temp dirs (11ms)\n✓ watcher › debounces rapid writes (29ms)\n✓ watcher › survives cleanup race (44ms)\n\nrun 2 …\n✓ watcher › ignores temp dirs (10ms)\n✓ watcher › debounces rapid writes (28ms)",
+    images: [],
+    durationMs: null,
+  });
+
+  S.messages = [
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "CI keeps flaking on the watcher tests. Can you find the race? Two screenshots from the failing run are attached.",
+        },
+        { type: "image", data: photoA, mimeType: "image/jpeg" },
+        { type: "image", data: photoB, mimeType: "image/jpeg" },
+      ],
+      timestamp: now - 420000,
+    },
+    {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: [
+        {
+          type: "thinking",
+          thinking:
+            "The failure only happens on run 4 of 5, and the error is EBUSY on unlink. That smells like the temp directory is removed while a recursive watcher still holds a handle. I should look at the cleanup path first, then reproduce with --rerun 5 before changing anything.",
+        },
+        {
+          type: "text",
+          text: "The failure is a race between the watcher and **cleanup**, not a slow assertion. `resetDir()` unlinks `tmp/watcher-*` while the recursive watcher still holds a handle, so the next `writeFile` recreates the path and the following `unlink` returns `EBUSY`.",
+        },
+        {
+          type: "toolCall",
+          id: "call_bash_1",
+          name: "bash",
+          arguments: { command: "bun test test/watcher.test.ts --rerun 5" },
+        },
+      ],
+      usage: { reasoning: 412, output: 168, totalTokens: 580, cost: { total: 0.012 } },
+      stopReason: "toolUse",
+      timestamp: now - 400000,
+    },
+    { role: "toolResult", toolCallId: "call_bash_1", toolName: "bash", content: [{ type: "text", text: "$ bun test test/watcher.test.ts --rerun 5\n\n✓ watcher › ignores temp dirs (12ms)\n✓ watcher › debounces rapid writes (31ms)\n✗ watcher › survives cleanup race (run 4)\n  error: EBUSY: resource busy or locked, unlink 'tmp/watcher-144'\n\n4 passed, 1 failed" }], isError: false, timestamp: now - 398700 },
+    {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: [
+        {
+          type: "text",
+          text: "It reproduces on the fourth run. I checked whether a debounce fix was already attempted:",
+        },
+        {
+          type: "toolCall",
+          id: "call_grep_2",
+          name: "grep",
+          arguments: { pattern: "setTimeout\\(.*3000" },
+        },
+      ],
+      usage: { reasoning: 88, output: 42, totalTokens: 130 },
+      stopReason: "toolUse",
+      timestamp: now - 390000,
+    },
+    { role: "toolResult", toolCallId: "call_grep_2", toolName: "grep", content: [{ type: "text", text: "No matches found for /setTimeout\\(.*3000/ in src/ or test/.\n\nChecked 84 files in 96ms." }], isError: true, timestamp: now - 389900 },
+    {
+      role: "user",
+      content: "Try the flaky test in isolation, then compare the three runs.",
+      timestamp: now - 240000,
+    },
+    {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: [
+        {
+          type: "text",
+          text:
+            "## Isolated run\n\n" +
+            "I moved the cleanup behind the watcher's `close()` promise. Keeping the diff small makes the race easy to reason about:\n\n" +
+            "```ts\n" +
+            "// test/watcher.test.ts\n" +
+            "import { afterEach, describe, expect, test } from \"bun:test\";\n" +
+            "import { mkdtemp, rm, writeFile } from \"node:fs/promises\";\n" +
+            "import { tmpdir } from \"node:os\";\n" +
+            "import { join } from \"node:path\";\n" +
+            "import { watchTree } from \"../src/watch\";\n" +
+            "\n" +
+            "describe(\"watcher\", () => {\n" +
+            "  let dir: string;\n" +
+            "  let watcher: Awaited<ReturnType<typeof watchTree>>;\n" +
+            "\n" +
+            "  afterEach(async () => {\n" +
+            "    // close first: the watcher holds an inotify handle to the dir\n" +
+            "    await watcher?.close();\n" +
+            "    await rm(dir, { recursive: true, force: true });\n" +
+            "  });\n" +
+            "\n" +
+            "  test(\"survives cleanup race\", async () => {\n" +
+            "    dir = await mkdtemp(join(tmpdir(), \"watcher-\"));\n" +
+            "    watcher = await watchTree(dir, { debounceMs: 12 });\n" +
+            "\n" +
+            "    const seen: string[] = [];\n" +
+            "    watcher.on(\"change\", (path) => seen.push(path));\n" +
+            "\n" +
+            "    for (let i = 0; i < 3; i++) {\n" +
+            "      await writeFile(join(dir, `file-${i}.txt`), String(i));\n" +
+            "    }\n" +
+            "    await watcher.idle();\n" +
+            "\n" +
+            "    expect(seen).toEqual([\n" +
+            "      \"file-0.txt\",\n" +
+            "      \"file-1.txt\",\n" +
+            "      \"file-2.txt\",\n" +
+            "    ]);\n" +
+            "  });\n" +
+            "});\n" +
+            "```\n\n" +
+            "The three isolated runs agree:\n\n" +
+            "| run | duration | result | note |\n" +
+            "| --- | --- | --- | --- |\n" +
+            "| 1 | 118ms | pass | cold cache |\n" +
+            "| 2 | 96ms | pass | — |\n" +
+            "| 3 | 544ms | **fail** | EBUSY on unlink |\n\n" +
+            "> The third run is the interesting one: it fails only after the suite has touched `tmp/watcher-*` at least twice.\n\n" +
+            "Next steps:\n\n" +
+            "- close the watcher before `rm()` in `afterEach`\n" +
+            "- add a regression test that runs the cleanup path twice\n" +
+            "- keep the rerun loop in CI, but cap it at 3 attempts\n\n" +
+            "Details in [the CI log](https://ci.example.dev/pi-mobile/runs/1442).",
+        },
+        { type: "toolCall", id: "call_read_4", name: "read", arguments: { path: "src/watch.ts" } },
+      ],
+      usage: { reasoning: 640, output: 420, totalTokens: 1060 },
+      stopReason: "toolUse",
+      timestamp: now - 60000,
+    },
+  ];
+
+  S.live = {
+    role: "assistant",
+    model: "claude-sonnet-4",
+    content: [
+      {
+        type: "text",
+        text: "Running the suite three times to confirm the fix holds under repetition.",
+      },
+      {
+        type: "toolCall",
+        id: "call_bash_3",
+        name: "bash",
+        arguments: { command: "for i in 1 2 3; do bun test test/watcher.test.ts; done" },
+        _streaming: true,
+      },
+    ],
+    usage: { thinking: 120, totalTokens: 180 },
+    timestamp: now,
+  };
+
+  const dialogParam = params.get("dialog");
+  if (dialogParam !== "0") {
+    const method = ["select", "confirm", "input", "editor"].includes(dialogParam) ? dialogParam : "select";
+    S.dialogs = [mockDialog(method)];
+  }
+
+  renderAll();
+  queueDialogs();
+  window.setTimeout(() => {
+    showToast("pi wants to run: bun test test/watcher.test.ts", "warning", 12000, "notify");
+  }, 350);
+}
+
+// --------------------------------------------------------------------- go
+start();
