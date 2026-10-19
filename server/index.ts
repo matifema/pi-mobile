@@ -1,4 +1,6 @@
 import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
 import { Auth } from "./auth";
 import { RpcError } from "./rpc";
 import { PiSupervisor, resolveSupervisorConfig } from "./session";
@@ -87,6 +89,21 @@ async function readBody(req: Request): Promise<Uint8Array> {
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+// `~` and relative paths are resolved against the workspace, so the phone can link to
+// exactly what the agent wrote (`report.pdf`) without knowing the server's cwd.
+function expandPath(input: string): string {
+  if (input === "~") return homedir();
+  if (input.startsWith("~/")) return resolve(homedir(), input.slice(2));
+  return resolve(supervisor.workspace, input);
+}
+
+function contentDisposition(path: string, inline: boolean): string {
+  const name = basename(path);
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const kind = inline ? "inline" : "attachment";
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
 function requiredString(body: Record<string, unknown>, key: string): string {
@@ -287,6 +304,29 @@ const server = Bun.serve({
         const command = requiredString(body, "command");
         const data = (await supervisor.request("bash", { command }, BASH_TIMEOUT)) as Record<string, unknown>;
         return json({ ok: true, ...data });
+      }
+
+      if (path === "/api/file" && (req.method === "GET" || req.method === "HEAD")) {
+        const requested = url.searchParams.get("path");
+        if (!requested) return fail("path is required", 400);
+        if (requested.includes("\0")) return fail("bad path", 400);
+        const target = expandPath(requested);
+        let stat;
+        try {
+          stat = statSync(target);
+        } catch {
+          return fail("not found", 404);
+        }
+        // Reject directories and devices/FIFOs: `Bun.file` would happily block on /dev/zero.
+        if (!stat.isFile()) return fail("not a regular file", 400);
+        const headers: Record<string, string> = {
+          "content-type": Bun.file(target).type || "application/octet-stream",
+          "content-length": String(stat.size),
+          "content-disposition": contentDisposition(target, url.searchParams.get("inline") === "1"),
+          "cache-control": "no-store",
+        };
+        if (req.method === "HEAD") return new Response(null, { headers });
+        return new Response(Bun.file(target), { headers });
       }
 
       if (path === "/api/sessions" && req.method === "GET") {

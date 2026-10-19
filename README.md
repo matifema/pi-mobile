@@ -141,6 +141,19 @@ child in the new directory.
 - **Dialogs are real.** `ask_user_question`, `confirm`, `input`, and `editor` requests from
   extensions are forwarded to the phone; answer them as you would at the TUI.
 - **Image payloads** are capped at 12 MB total (413 above that).
+- **File downloads** (`/api/file?path=…`) require the same cookie. Paths are resolved against the
+  workspace, `~` expands to `$HOME`, and only regular files are served — no directories or devices.
+  The endpoint is not sandboxed: any file your user can read can be fetched by a token holder.
+
+## Downloading files
+
+Anything the agent writes can be pulled down from the phone:
+
+- every `read`/`write`/`edit` tool card shows a download button next to its header when the tool
+  call carries a `path`/`file_path` argument;
+- markdown links to local paths (`[report](/tmp/report.pdf)`, `[x](report.pdf)`, `[x](~/out/x.pdf)`)
+  become download links in assistant messages;
+- or hit `/api/file?path=<path>` directly (`&inline=1` to display instead of download).
 
 ## Configuration
 

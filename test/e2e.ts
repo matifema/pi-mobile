@@ -506,6 +506,29 @@ describe("acceptance #1", () => {
     expect(unauthenticated.status).toBe(401);
   }, 15_000);
 
+  test("file downloads resolve against the workspace and refuse directories", async () => {
+    writeFileSync(join(workDir!, "artifact.txt"), "downloaded\n");
+
+    const ok = await fetch(`${BASE}/api/file?path=artifact.txt`, { headers: authHeaders() });
+    expect(ok.status).toBe(200);
+    expect(await ok.text()).toBe("downloaded\n");
+    expect(ok.headers.get("content-disposition")).toContain("attachment");
+    expect(ok.headers.get("content-disposition")).toContain('filename="artifact.txt"');
+
+    const inline = await fetch(
+      `${BASE}/api/file?path=${encodeURIComponent(join(workDir!, "artifact.txt"))}&inline=1`,
+      { headers: authHeaders() },
+    );
+    expect(inline.status).toBe(200);
+    expect(inline.headers.get("content-disposition")).toStartWith("inline");
+
+    const dir = await fetch(`${BASE}/api/file?path=${encodeURIComponent(workDir!)}`, { headers: authHeaders() });
+    expect(dir.status).toBe(400);
+
+    const anonymous = await fetch(`${BASE}/api/file?path=artifact.txt`);
+    expect(anonymous.status).toBe(401);
+  }, 15_000);
+
   test("a malformed session cookie is 401, not 500", async () => {
     const malformed = await fetch(`${BASE}/api/bootstrap`, {
       headers: { cookie: "pm_session=%" },

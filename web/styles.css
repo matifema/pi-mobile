@@ -493,11 +493,13 @@ button.status-item::after { content: ""; position: absolute; inset: -7px -6px; }
 }
 .tool[data-status="error"] { border-left: 2px solid var(--err); }
 .tool[data-status="running"] { border-color: color-mix(in srgb, var(--accent) 22%, var(--line)); }
+.tool-row { display: flex; align-items: stretch; }
 .tool-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 44px;
   padding: 0 11px;
   border: 0;
@@ -508,6 +510,20 @@ button.status-item::after { content: ""; position: absolute; inset: -7px -6px; }
   transition: background var(--dur) var(--ease);
 }
 @media (hover: hover) { .tool-head:hover { background: color-mix(in srgb, var(--bg-elev-2) 60%, transparent); } }
+.tool-dl {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  border-left: 1px solid var(--line);
+  color: var(--fg-meta);
+  text-decoration: none;
+  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.tool-dl[hidden] { display: none; }
+.tool-dl svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+@media (hover: hover) { .tool-dl:hover { color: var(--accent-text); background: color-mix(in srgb, var(--bg-elev-2) 60%, transparent); } }
+.tool-dl:active { background: var(--bg-elev-2); }
 .tool-icon { display: grid; place-items: center; flex: none; width: 15px; height: 15px; color: var(--fg-meta); }
 .tool-icon svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .tool[data-status="running"] .tool-icon { color: var(--accent-text); }

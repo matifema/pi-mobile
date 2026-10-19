@@ -73,6 +73,7 @@ const ICONS = {
   camera: '<svg viewBox="0 0 24 24"><path d="M4 8.5h3l1.5-2h7l1.5 2h3v10H4z"/><circle cx="12" cy="13.2" r="3"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5L14 17l2.5-2.5L20 18"/></svg>',
   switch: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
+  download: '<svg viewBox="0 0 24 24"><path d="M12 4v9.5"/><path d="m7.8 9.8 4.2 4.2 4.2-4.2"/><path d="M5.5 19h13"/></svg>',
 };
 
 const TOOL_ICONS = {
@@ -756,6 +757,17 @@ function contentParts(content) {
   return { text, images };
 }
 
+function toolFilePath(call) {
+  const args = call?.arguments;
+  if (!args || typeof args !== "object") return "";
+  const value = args.path ?? args.file_path ?? args.filePath;
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function downloadHref(path, inline = false) {
+  return `/api/file?path=${encodeURIComponent(path)}${inline ? "&inline=1" : ""}`;
+}
+
 function toolCard(call, info) {
   const data = info || { status: "pending", output: "", images: [] };
   const node = h("article", { class: "tool", dataset: { toolId: call.id, status: data.status || "pending" } });
@@ -772,12 +784,14 @@ function toolCard(call, info) {
     argEl,
     h("span", { class: "tool-meta" }, durationEl, dot)
   );
+  // Sibling of the button, not nested inside it: interactive elements can't nest.
+  const dl = h("a", { class: "tool-dl", title: "Download file", hidden: true, html: ICONS.download });
   const out = h("pre", { class: "tool-out" });
   const note = h("div", { class: "tool-note" });
   const imgs = h("div", { class: "tool-imgs" });
   const body = h("div", { class: "tool-body" }, out, note, imgs);
-  node.append(head, body);
-  node._refs = { head, nameEl, argEl, durationEl, body, out, note, imgs };
+  node.append(h("div", { class: "tool-row" }, head, dl), body);
+  node._refs = { head, nameEl, argEl, durationEl, body, out, note, imgs, dl };
   node._call = call;
   node._open = false;
   head.addEventListener("click", () => {
@@ -806,6 +820,14 @@ function paintToolCard(node, call, info, initial = false) {
   const summary = toolSummary(call);
   refs.argEl.textContent = summary;
   refs.argEl.dataset.empty = summary ? "false" : "true";
+
+  const filePath = toolFilePath(call);
+  refs.dl.hidden = !filePath;
+  if (filePath) {
+    refs.dl.href = downloadHref(filePath);
+    refs.dl.download = filePath.slice(filePath.lastIndexOf("/") + 1);
+    refs.dl.title = `Download ${filePath}`;
+  }
   refs.durationEl.textContent = formatDuration(info?.durationMs);
   refs.durationEl.hidden = !info?.durationMs;
 

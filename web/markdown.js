@@ -27,14 +27,27 @@ function inline(raw) {
   return out;
 }
 
+function isLocalPath(value) {
+  if (!value || value.startsWith("//")) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
+  return (
+    /^(?:~\/|\.{1,2}\/|\/|[A-Za-z0-9._-]+\/)/.test(value) || /^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}$/.test(value)
+  );
+}
+
 function formatText(plain) {
   let s = escapeHtml(plain);
 
-  // [label](https://…) — only http(s). Everything else stays literal text.
+  // [label](https://…) and [label](path/to/file.pdf) — anything else stays literal text.
   s = s.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (match, label, href) => {
     const decoded = href.replace(/&amp;/g, "&");
-    if (!/^https?:\/\//i.test(decoded)) return match;
-    return `<a href="${escapeAttr(decoded)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    if (/^https?:\/\//i.test(decoded)) {
+      return `<a href="${escapeAttr(decoded)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    }
+    if (isLocalPath(decoded)) {
+      return `<a href="/api/file?path=${encodeURIComponent(decoded)}" class="file-link" download>${label}</a>`;
+    }
+    return match;
   });
 
   // bold, then italic; underscore emphasis only at word boundaries so
