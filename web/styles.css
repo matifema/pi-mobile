@@ -912,6 +912,8 @@ th + th, td + td { border-left: 1px solid var(--line); }
 .row-icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .row-icon.accent { color: var(--accent-text); }
 .sheet-section { padding: 12px 2px 6px; font: 9px/1 var(--mono); letter-spacing: .11em; text-transform: uppercase; color: var(--fg-meta); }
+/* Folder paths are case-sensitive, so this heading must not be uppercased. */
+.sheet-section-path { font-size: 10px; letter-spacing: .02em; text-transform: none; }
 .sheet-note { padding: 10px 2px; font-size: 12.5px; line-height: 1.55; color: var(--fg-meta); }
 .sheet-loading { padding: 22px 2px; font: 11px/1.5 var(--mono); color: var(--fg-meta); }
 
@@ -957,6 +959,12 @@ textarea.field-short { min-height: 84px; }
 .field-label { display: block; margin: 12px 0 6px; font: 9.5px/1 var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--fg-meta); }
 .field-error { margin: 8px 0 0; font: 12px/1.5 var(--mono); color: var(--err); }
 .field-error[hidden] { display: none; }
+
+/* folder picker: editable path + go, list below */
+.field-row { display: flex; gap: 8px; align-items: stretch; }
+.field-row .field { flex: 1 1 auto; min-width: 0; font: 13px/1.5 var(--mono); }
+.field-row .btn-go { flex: 0 0 auto; min-width: 58px; font: 12px/1 var(--mono); letter-spacing: .04em; }
+.folder-list .row[disabled] { opacity: .4; cursor: default; }
 
 /* meter */
 .meter { height: 6px; border-radius: 3px; background: var(--bg-elev-2); overflow: hidden; margin: 10px 0 4px; }

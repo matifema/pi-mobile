@@ -444,9 +444,14 @@ function sessionTitle() {
 }
 
 function workspaceShort() {
-  if (!S.workspace) return "no workspace";
-  const home = S.workspace.replace(/^\/(home|Users)\/[^/]+/, "~");
-  return home === "~" ? "~" : home;
+  return S.workspace ? shortPath(S.workspace) : "no workspace";
+}
+
+/** `/home/mat/x` → `~/x`, so long paths fit a phone's sheet header. */
+function shortPath(path) {
+  if (!path) return "";
+  const short = String(path).replace(/^\/(home|Users)\/[^/]+/, "~");
+  return short || "/";
 }
 
 function currentModel() {
@@ -2825,7 +2830,9 @@ function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
 
   const focusTarget =
     sheet.querySelector("[data-autofocus]") ||
-    sheet.querySelector(".field") ||
+    // Sheets with a text field normally focus it; `data-no-autofocus` keeps the phone keyboard
+    // down for pickers whose field is only edited occasionally.
+    sheet.querySelector(".field:not([data-no-autofocus])") ||
     (dialog ? sheet.querySelector(".sheet-actions .btn:not(.btn-primary)") : null) ||
     sheet.querySelector(".sheet-actions .btn-primary") ||
     closeBtn ||
@@ -2981,6 +2988,16 @@ function openCompactSheet() {
   });
 }
 
+function resetConversation() {
+  S.messages = [];
+  S.live = null;
+  S.streaming = false;
+  S.tools.clear();
+  S.openTools.clear();
+  S.fleet.clear();
+  renderAll();
+}
+
 function openSessionsSheet() {
   const state = openSheet({
     title: "Sessions",
@@ -2988,50 +3005,75 @@ function openSessionsSheet() {
     body: sheetLoading("loading sessions…"),
     actions: [
       { label: "Close", class: "btn", onClick: closeSheet },
-      { label: "New session", class: "btn btn-primary", onClick: createNewSession },
+      { label: "New session", class: "btn btn-primary", onClick: () => openFolderSheet({ mode: "new" }) },
     ],
   });
   api("GET", "/api/sessions")
     .then((response) => {
       if (S.sheet !== state) return;
       state.body.textContent = "";
-      const sessions = Array.isArray(response?.sessions) ? response.sessions : [];
-      if (!sessions.length) {
-        state.body.append(h("div", { class: "sheet-note", text: "No sessions yet in this workspace." }));
+
+      const folderRow = h(
+        "button",
+        { class: "row", type: "button" },
+        h("span", { class: "row-icon", html: ICONS.folder }),
+        h(
+          "span",
+          { class: "row-main" },
+          h("span", { class: "row-title", text: "Workspace" }),
+          h("span", { class: "row-sub", text: `${workspaceShort()} · tap to change` })
+        ),
+        h("span", { class: "row-chev", text: "›" })
+      );
+      folderRow.addEventListener("click", () => openFolderSheet({ mode: "folder" }));
+      state.body.append(folderRow);
+
+      // Older servers only send `sessions`; keep those chats visible rather than an empty sheet.
+      const folders = Array.isArray(response?.folders)
+        ? response.folders
+        : [{ cwd: response?.cwd || S.workspace, dir: "", sessions: Array.isArray(response?.sessions) ? response.sessions : [] }];
+      const total = folders.reduce((count, folder) => count + (folder.sessions?.length || 0), 0);
+      if (!total) {
+        state.body.append(h("div", { class: "sheet-note", text: "No chats yet. New session starts one in this folder." }));
         return;
       }
-      for (const session of sessions) {
-        const current = session.path === S.state.sessionFile;
-        const row = h(
-          "button",
-          { class: "row", type: "button", "aria-selected": String(Boolean(current)) },
-          h("span", { class: "row-icon", html: ICONS.switch }),
-          h(
-            "span",
-            { class: "row-main" },
-            h("span", { class: "row-title", text: session.name || basename(session.path).replace(/\.jsonl$/, "") }),
-            h("span", { class: "row-sub", text: [relativeTime(session.mtime), formatBytes(session.size)].filter(Boolean).join(" · ") })
-          ),
-          current ? h("span", { class: "row-badge", text: "current" }) : h("span", { class: "row-check", html: ICONS.check })
+
+      for (const folder of folders) {
+        const active = Boolean(folder.cwd) && folder.cwd === S.workspace;
+        state.body.append(
+          h("div", {
+            class: "sheet-section sheet-section-path",
+            text: `${shortPath(folder.cwd || basename(folder.dir))}${active ? " · current" : ""}`,
+          })
         );
-        row.addEventListener("click", async () => {
-          try {
-            await api("POST", "/api/switch-session", { path: session.path });
-            closeSheet();
-            S.messages = [];
-            S.live = null;
-            S.streaming = false;
-            S.tools.clear();
-            S.openTools.clear();
-            S.fleet.clear();
-            renderAll();
-            await refreshBootstrap({ quiet: true });
-            showToast("session switched", "success");
-          } catch (error) {
-            showToast(error.message || "could not switch session", "error");
-          }
-        });
-        state.body.append(row);
+        for (const session of folder.sessions || []) {
+          const current = session.path === S.state.sessionFile;
+          const row = h(
+            "button",
+            { class: "row", type: "button", "aria-selected": String(Boolean(current)) },
+            h("span", { class: "row-icon", html: ICONS.switch }),
+            h(
+              "span",
+              { class: "row-main" },
+              h("span", { class: "row-title", text: session.name || basename(session.path).replace(/\.jsonl$/, "") }),
+              h("span", { class: "row-sub", text: [relativeTime(session.mtime), formatBytes(session.size)].filter(Boolean).join(" · ") })
+            ),
+            current ? h("span", { class: "row-badge", text: "current" }) : h("span", { class: "row-check", html: ICONS.check })
+          );
+          row.addEventListener("click", async () => {
+            try {
+              // One call: the server also restarts the child in the session's own folder.
+              const opened = await api("POST", "/api/open-session", { path: session.path });
+              closeSheet();
+              resetConversation();
+              await refreshBootstrap({ quiet: true });
+              showToast(opened?.restarted ? "switched folder · chat opened" : "session switched", "success");
+            } catch (error) {
+              showToast(error.message || "could not switch session", "error");
+            }
+          });
+          state.body.append(row);
+        }
       }
     })
     .catch((error) => {
@@ -3041,26 +3083,150 @@ function openSessionsSheet() {
     });
 }
 
-async function createNewSession() {
-  try {
-    const response = await api("POST", "/api/new-session", {});
-    if (response?.cancelled) {
-      showToast("new session cancelled by an extension", "warning");
+/**
+ * Folder picker. `mode: "new"` creates a chat in the chosen folder; `mode: "folder"` only
+ * moves the workspace. Browsing never changes anything — the primary action commits.
+ */
+function openFolderSheet({ mode = "new" } = {}) {
+  const state = { dir: S.workspace || "~", gen: 0, busy: false };
+  const pathField = h("input", {
+    class: "field",
+    type: "text",
+    value: state.dir,
+    placeholder: "~/folder",
+    spellcheck: "false",
+    autocapitalize: "off",
+    autocomplete: "off",
+    "aria-label": "Folder path",
+    "data-no-autofocus": "1",
+  });
+  const errorEl = h("p", { class: "field-error", hidden: true });
+  const list = h("div", { class: "folder-list" }, sheetLoading("loading folders…"));
+  const goBtn = h("button", { class: "btn btn-go", type: "button", text: "go", "aria-label": "Open this path" });
+  const sheet = openSheet({
+    title: "Choose a folder",
+    subtitle: mode === "new" ? "The new chat runs in this folder." : "Chats run in this folder from now on.",
+    body: [h("div", { class: "field-row" }, pathField, goBtn), errorEl, list],
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      { label: mode === "new" ? "Create chat here" : "Use this folder", class: "btn btn-primary", onClick: () => void commit() },
+    ],
+  });
+  const primary = sheet.sheet.querySelector(".sheet-actions .btn-primary");
+
+  function fail(message) {
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  }
+
+  function render(data) {
+    list.textContent = "";
+    const up = h(
+      "button",
+      { class: "row", type: "button", disabled: !data.parent },
+      h("span", { class: "row-chev", text: "↑" }),
+      h("span", { class: "row-main" }, h("span", { class: "row-title", text: "parent folder" }))
+    );
+    if (data.parent) up.addEventListener("click", () => void load(data.parent));
+    list.append(up);
+
+    if (data.home && data.path !== data.home) {
+      const home = h(
+        "button",
+        { class: "row", type: "button" },
+        h("span", { class: "row-icon", html: ICONS.folder }),
+        h("span", { class: "row-main" }, h("span", { class: "row-title", text: "home" }), h("span", { class: "row-sub", text: "~" }))
+      );
+      home.addEventListener("click", () => void load(data.home));
+      list.append(home);
+    }
+
+    const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+    list.append(h("div", { class: "sheet-section", text: dirs.length ? `folders · ${dirs.length}` : "folders" }));
+    if (!dirs.length) list.append(h("div", { class: "sheet-note", text: "No subfolders here. Create the chat in this one." }));
+    for (const dir of dirs) {
+      const row = h(
+        "button",
+        { class: "row", type: "button" },
+        h("span", { class: "row-icon", html: ICONS.folder }),
+        h("span", { class: "row-main" }, h("span", { class: "row-title", text: dir.name })),
+        h("span", { class: "row-chev", text: "›" })
+      );
+      row.addEventListener("click", () => void load(dir.path));
+      list.append(row);
+    }
+    if (data.truncated) {
+      list.append(h("div", { class: "sheet-note", text: "Only the first folders are shown; type a path to reach deeper ones." }));
+    }
+  }
+
+  async function load(path) {
+    const gen = ++state.gen;
+    errorEl.hidden = true;
+    list.textContent = "";
+    list.append(sheetLoading("loading folders…"));
+    let data;
+    try {
+      data = await api("GET", `/api/dirs?path=${encodeURIComponent(path)}`);
+    } catch (error) {
+      if (gen !== state.gen || S.sheet !== sheet) return;
+      list.textContent = "";
+      list.append(h("div", { class: "sheet-note", text: "Pick a folder below, or fix the path above." }));
+      fail(error.status === 404 ? "no such folder" : error.status === 400 ? "that path is not a folder" : error.message || "could not read that folder");
       return;
     }
-    closeSheet();
-    S.messages = [];
-    S.live = null;
-    S.streaming = false;
-    S.tools.clear();
-    S.openTools.clear();
-    S.fleet.clear();
-    renderAll();
-    await refreshBootstrap({ quiet: true });
-    showToast("new session", "success");
-  } catch (error) {
-    showToast(error.message || "could not create session", "error");
+    if (gen !== state.gen || S.sheet !== sheet) return;
+    state.dir = data.path;
+    pathField.value = data.path;
+    render(data);
   }
+
+  async function commit() {
+    if (state.busy) return;
+    state.busy = true;
+    errorEl.hidden = true;
+    if (primary) primary.disabled = true;
+    const target = pathField.value.trim() || state.dir;
+    try {
+      // The server no-ops when the folder is unchanged, so a typed alias never restarts pi.
+      const moved = await api("POST", "/api/workspace", { cwd: target });
+      const cwd = moved?.cwd || target;
+      if (mode === "new") {
+        const response = await api("POST", "/api/new-session", {});
+        if (response?.cancelled) {
+          showToast("new session cancelled by an extension", "warning");
+          state.busy = false;
+          if (primary) primary.disabled = false;
+          return;
+        }
+      }
+      closeSheet();
+      resetConversation();
+      await refreshBootstrap({ quiet: true });
+      showToast(mode === "new" ? `new session · ${shortPath(cwd)}` : `folder · ${shortPath(cwd)}`, "success");
+    } catch (error) {
+      state.busy = false;
+      if (primary) primary.disabled = false;
+      fail(
+        error.status === 409
+          ? "pi is still answering — stop it, then switch folders"
+          : error.message || "could not use that folder"
+      );
+    }
+  }
+
+  pathField.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    pathField.blur();
+    void load(pathField.value.trim() || state.dir);
+  });
+  goBtn.addEventListener("click", () => {
+    pathField.blur();
+    void load(pathField.value.trim() || state.dir);
+  });
+
+  void load(state.dir);
 }
 
 // ----------------------------------------------------------------- dialogs

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { EventHub, LogRing, PiConnection, RpcError } from "./rpc";
 import { defaultSessionDir } from "./sessions";
 
@@ -8,6 +9,8 @@ export interface SupervisorConfig {
   workspace: string;
   sessionDir: string;
   sessionDirOverride: boolean;
+  /** Directory whose subdirectories hold the phone's per-workspace session dirs. */
+  sessionsRoot: string;
   name: string;
   approve: boolean;
 }
@@ -93,6 +96,14 @@ export class PiSupervisor {
 
   get sessionDir(): string {
     return this.config.sessionDir;
+  }
+
+  get sessionsRoot(): string {
+    return this.config.sessionsRoot;
+  }
+
+  get sessionDirOverride(): boolean {
+    return this.config.sessionDirOverride;
   }
 
   get isStreaming(): boolean {
@@ -360,11 +371,25 @@ export class PiSupervisor {
     await this.replaceChild();
   }
 
+  /** Drop everything cached from the old child, so a restart never resurrects its transcript. */
+  private resetCache(): void {
+    this.cached = {
+      state: null,
+      stats: null,
+      messages: [],
+      commands: [],
+      models: [],
+      thinkingLevels: DEFAULT_THINKING_LEVELS.slice(),
+      queue: { steering: [], followUp: [] },
+    };
+  }
+
   private async replaceChild(): Promise<void> {
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    this.resetCache();
     const old = this.conn;
     this.conn = null;
     this.backoff = 1000;
@@ -407,6 +432,7 @@ export function resolveSupervisorConfig(env: NodeJS.ProcessEnv = process.env): S
     workspace,
     sessionDir,
     sessionDirOverride: Boolean(override),
+    sessionsRoot: override ? dirname(override) : join(home, ".pi-mobile", "sessions"),
     name: env.PI_MOBILE_NAME || "mobile",
     approve: env.PI_MOBILE_APPROVE === "1",
   };

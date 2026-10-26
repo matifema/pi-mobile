@@ -1,8 +1,9 @@
 # pi-mobile
 
 A phone-sized PWA that drives a real `pi` coding session on this machine: streaming chat, images,
-skills/prompt-templates/extension commands, model and thinking control, session switching, and
-extension dialogs (`ask_user_question`, confirms).
+skills/prompt-templates/extension commands, model and thinking control, choosing the working folder
+from the phone, session switching across folders, and extension dialogs (`ask_user_question`,
+confirms).
 
 It is a small Bun server (zero dependencies, no build step) that spawns **one** `pi --mode rpc`
 child. The server binds `127.0.0.1:8787`; `tailscale serve` terminates TLS and publishes it to the
@@ -22,7 +23,8 @@ stdin/stdout. Consequences:
 
 - The phone gets **its own** pi process and its own session — not a mirror of a TUI session.
 - Phone sessions live in a separate directory (see [Session isolation](#session-isolation)).
-- One pi child at a time. Switching workspace restarts it; switching session reloads it.
+- One pi child at a time. Switching workspace restarts it; switching session reloads it, and
+  opening a chat that lives in another folder restarts it there first.
 - The child is managed by the server: spawn, request/response correlation, SSE fan-out,
   restart with backoff, and graceful shutdown.
 
@@ -125,6 +127,26 @@ The cookie is an HMAC of the token, so every existing cookie stops working immed
 workspace so chats from different workspaces stay apart.
 The workspace itself defaults to `PI_MOBILE_CWD` or `$HOME`, and `/api/workspace` restarts the pi
 child in the new directory.
+
+## Choosing a folder from the phone
+
+The app is not bound to one directory: the session sheet has a **Workspace** row and **New session**
+asks where the chat should run.
+
+- **Browse.** `GET /api/dirs?path=…` lists the laptop's subdirectories (dotfolders hidden unless
+  `all=1`, symlinks to directories followed, capped at 400 entries). `~` expands to `$HOME` and a
+  relative path resolves against the current workspace.
+- **Type.** The path field accepts any path and is the way to jump straight to a deep folder;
+  `go` (or Enter) lists it, and the primary action uses exactly what the field says.
+- **Create here.** `POST /api/workspace` moves the child (a no-op when the folder is unchanged), then
+  `POST /api/new-session` starts the chat. Because pi has one process per workspace, moving folders
+  restarts the child — the previous chat keeps its `.jsonl` under the old folder's session dir.
+- **Refused while streaming.** Switching folders mid-answer would kill it, so `/api/workspace` and
+  `/api/open-session` answer 409 until the turn ends (tap stop).
+- **Every folder's chats are listed.** `/api/sessions` groups the phone's sessions by the `cwd` in
+  their header, so an old chat is reachable without remembering which folder it lived in. Tapping one
+  calls `/api/open-session`, which restarts the child in that session's folder *before* switching —
+  otherwise `bash` would keep running in the wrong directory.
 
 ## Security
 
@@ -256,7 +278,7 @@ remaining status. Lingering, if you enabled it, stays on:
 
 ```
 server/     Bun server: HTTP + SSE, pi RPC child, auth, static files, session list
-  index.ts  rpc.ts  session.ts  sessions.ts  auth.ts  static.ts
+  index.ts  rpc.ts  session.ts  sessions.ts  dirs.ts  auth.ts  static.ts
 web/        PWA shell (index.html, app.js, styles.css, markdown.js, manifest.webmanifest,
             sw.js, icons/)
 test/       fake-pi.ts (RPC-speaking fake pi), e2e.ts, ui-integration.mjs (dev harness)

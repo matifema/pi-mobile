@@ -56,9 +56,11 @@ All success bodies include `ok: true` unless stated otherwise.
 | POST | `/api/compact` | `{instructions?}` | `{ok:true}` |
 | POST | `/api/new-session` | `{name?}` | `{ok:true}` |
 | POST | `/api/switch-session` | `{path}` | `{ok:true}` |
-| POST | `/api/workspace` | `{cwd}` | `{ok:true, cwd}` (restarts the pi child) |
+| POST | `/api/open-session` | `{path}` | `{ok:true, restarted, cwd}` (restarts the child in the session's own cwd first) |
+| POST | `/api/workspace` | `{cwd}` | `{ok:true, cwd, changed}` (restarts the pi child) |
+| GET | `/api/dirs` | `?path=&all=1` | `{ok:true, path, parent, home, dirs:[{name,path}], truncated}` |
 | POST | `/api/bash` | `{command}` | `{ok:true, output, exitCode, cancelled, truncated?}` |
-| GET | `/api/sessions` | – | `{ok:true, cwd, sessions:[{path,name,mtime,size}]}` |
+| GET | `/api/sessions` | – | `{ok:true, cwd, sessions:[{path,name,mtime,size,cwd}], folders:[{cwd,dir,sessions}]}` |
 | GET | `/api/events` | SSE, `Last-Event-ID` supported | see SSE |
 
 ### `GET /api/bootstrap`

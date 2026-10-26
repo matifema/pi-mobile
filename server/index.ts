@@ -1,10 +1,11 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { Auth } from "./auth";
+import { listDirectories } from "./dirs";
 import { RpcError } from "./rpc";
 import { PiSupervisor, resolveSupervisorConfig } from "./session";
-import { listSessions } from "./sessions";
+import { listSessionFolders, listSessions, readSessionCwd } from "./sessions";
 import { defaultWebRoot, serveStatic } from "./static";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -285,18 +286,67 @@ const server = Bun.serve({
       }
 
       if (path === "/api/switch-session" && req.method === "POST") {
-        const body = await readJson(req);
-        const sessionPath = requiredString(body, "path");
+        const raw = requiredString(await readJson(req), "path");
+        const sessionPath = isAbsolute(raw) ? resolve(raw) : resolve(supervisor.sessionDir, raw);
         const data = await supervisor.request("switch_session", { sessionPath });
         return json({ ok: true, ...(data as Record<string, unknown>) });
       }
 
+      // A session's cwd is the folder pi must run in: switching to a chat from another folder
+      // without restarting the child there would leave every bash call in the wrong directory.
+      if (path === "/api/open-session" && req.method === "POST") {
+        const body = await readJson(req);
+        const raw = requiredString(body, "path");
+        const sessionPath = isAbsolute(raw) ? resolve(raw) : resolve(supervisor.sessionDir, raw);
+        if (!existsSync(sessionPath) || !statSync(sessionPath).isFile()) throw new HttpError(404, "no such session");
+        const cwd = await readSessionCwd(sessionPath);
+        let restarted = false;
+        if (cwd && cwd !== supervisor.workspace) {
+          if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+            throw new HttpError(409, `that chat's folder is gone: ${cwd}`);
+          }
+          if (supervisor.isStreaming) throw new HttpError(409, "pi is still working; stop it before switching folders");
+          await supervisor.setWorkspace(cwd);
+          restarted = true;
+        }
+        const data = await supervisor.request("switch_session", { sessionPath });
+        return json({ ok: true, restarted, cwd: supervisor.workspace, ...(data as Record<string, unknown>) });
+      }
+
       if (path === "/api/workspace" && req.method === "POST") {
         const body = await readJson(req);
-        const cwd = requiredString(body, "cwd");
+        const cwd = expandPath(requiredString(body, "cwd"));
         if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new HttpError(400, "cwd is not a directory");
-        await supervisor.setWorkspace(cwd);
-        return json({ ok: true, cwd });
+        const changed = cwd !== supervisor.workspace;
+        if (changed) {
+          // Restarting the child mid-turn would silently kill the answer the phone is watching.
+          if (supervisor.isStreaming) throw new HttpError(409, "pi is still working; stop it before switching folders");
+          await supervisor.setWorkspace(cwd);
+        }
+        return json({ ok: true, cwd, changed, sessionDir: supervisor.sessionDir });
+      }
+
+      if (path === "/api/dirs" && req.method === "GET") {
+        const requested = url.searchParams.get("path") || supervisor.workspace;
+        if (requested.includes("\0")) throw new HttpError(400, "bad path");
+        const target = expandPath(requested);
+        let info;
+        try {
+          info = statSync(target);
+        } catch {
+          throw new HttpError(404, "no such folder");
+        }
+        if (!info.isDirectory()) throw new HttpError(400, "not a folder");
+        const { dirs, truncated } = await listDirectories(target, url.searchParams.get("all") === "1");
+        const parent = dirname(target);
+        return json({
+          ok: true,
+          path: target,
+          parent: parent === target ? null : parent,
+          home: homedir(),
+          dirs,
+          truncated,
+        });
       }
 
       if (path === "/api/bash" && req.method === "POST") {
@@ -330,8 +380,14 @@ const server = Bun.serve({
       }
 
       if (path === "/api/sessions" && req.method === "GET") {
-        const sessions = await listSessions(supervisor.sessionDir);
-        return json({ ok: true, cwd: supervisor.workspace, sessions });
+        // The phone can run chats in many folders; group them all so an old one is reachable
+        // without first switching the workspace back.
+        const folders = supervisor.sessionDirOverride
+          ? [{ cwd: supervisor.workspace, dir: supervisor.sessionDir, sessions: await listSessions(supervisor.sessionDir) }]
+          : await listSessionFolders(supervisor.sessionsRoot, supervisor.sessionDir, supervisor.workspace);
+        // `sessions` keeps the old contract: exactly what the active session dir holds.
+        const sessions = folders.filter((folder) => folder.dir === supervisor.sessionDir).flatMap((folder) => folder.sessions);
+        return json({ ok: true, cwd: supervisor.workspace, sessions, folders });
       }
 
       if (path.startsWith("/api/")) return fail("not found", 404);

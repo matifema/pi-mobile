@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { CLIENT_QUEUE_LIMIT, EventClient, EventHub } from "../server/rpc";
 import { PiSupervisor } from "../server/session";
+import { defaultSessionDir } from "../server/sessions";
 
 const REPO = resolve(import.meta.dir, "..");
 const BUN = process.execPath;
@@ -607,6 +608,140 @@ describe("acceptance #1", () => {
     expect(created.status).toBe(200);
     expect((await created.json()).cancelled).toBe(false);
   }, 15_000);
+});
+
+describe("folder picker", () => {
+  test("/api/dirs lists subfolders, hides dotfolders and expands ~", async () => {
+    mkdirSync(join(workDir, "alpha"), { recursive: true });
+    mkdirSync(join(workDir, "beta"), { recursive: true });
+
+    const response = await api(`/api/dirs?path=${encodeURIComponent("~")}`);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.path).toBe(workDir);
+    expect(body.home).toBe(workDir);
+    expect(body.parent).toBe(dirname(workDir));
+
+    const names = body.dirs.map((dir: any) => dir.name);
+    expect(names).toContain("alpha");
+    expect(names).toContain("beta");
+    expect(names).not.toContain(".pi-mobile");
+    expect(names).toEqual([...names].sort((a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })));
+    // Every entry carries an absolute path the client can descend into.
+    expect(body.dirs.every((dir: any) => dir.path.startsWith(`${workDir}/`))).toBe(true);
+
+    const all = await (await api(`/api/dirs?path=${encodeURIComponent(workDir)}&all=1`)).json();
+    expect(all.dirs.map((dir: any) => dir.name)).toContain(".pi-mobile");
+
+    // Files, not folders: the picker must not offer them.
+    writeFileSync(join(workDir, "not-a-folder.txt"), "x");
+    const file = await api(`/api/dirs?path=${encodeURIComponent(join(workDir, "not-a-folder.txt"))}`);
+    expect(file.status).toBe(400);
+    expect((await file.json()).error).toBe("not a folder");
+
+    const missing = await api(`/api/dirs?path=${encodeURIComponent(join(workDir, "gone"))}`);
+    expect(missing.status).toBe(404);
+
+    const unauthenticated = await fetch(`${BASE}/api/dirs`);
+    expect(unauthenticated.status).toBe(401);
+  }, 20_000);
+
+  test("/api/workspace refuses while pi is streaming", async () => {
+    await api("/api/prompt", { method: "POST", body: JSON.stringify({ message: "__slow__" }) });
+    await sse.waitFor((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta");
+
+    const conflict = await api("/api/workspace", {
+      method: "POST",
+      body: JSON.stringify({ cwd: join(workDir, "alpha") }),
+    });
+    expect(conflict.status).toBe(409);
+    await sse.waitFor((event) => event.type === "agent_settled", 15_000);
+
+    // Nothing moved: a refused switch must leave the child where it was.
+    const bootstrap = await (await api("/api/bootstrap")).json();
+    expect(bootstrap.workspace).toBe(workDir);
+  }, 30_000);
+
+  test("/api/workspace switches the folder, and a repeat is a no-op", async () => {
+    const alpha = join(workDir, "alpha");
+
+    const moved = await api("/api/workspace", { method: "POST", body: JSON.stringify({ cwd: "alpha" }) });
+    expect(moved.status).toBe(200);
+    const body = await moved.json();
+    expect(body.cwd).toBe(alpha);
+    expect(body.changed).toBe(true);
+    expect(body.sessionDir).toBe(defaultSessionDir(workDir, alpha));
+
+    const bootstrap = await (await api("/api/bootstrap")).json();
+    expect(bootstrap.workspace).toBe(alpha);
+
+    const again = await api("/api/workspace", { method: "POST", body: JSON.stringify({ cwd: alpha }) });
+    expect(again.status).toBe(200);
+    expect((await again.json()).changed).toBe(false);
+
+    const notDir = await api("/api/workspace", { method: "POST", body: JSON.stringify({ cwd: join(workDir, "not-a-folder.txt") }) });
+    expect(notDir.status).toBe(400);
+  }, 30_000);
+
+  test("/api/sessions groups chats by the folder they ran in", async () => {
+    const alpha = join(workDir, "alpha");
+    const beta = join(workDir, "beta");
+    const alphaDir = defaultSessionDir(workDir, alpha);
+    const betaDir = defaultSessionDir(workDir, beta);
+    mkdirSync(alphaDir, { recursive: true });
+    mkdirSync(betaDir, { recursive: true });
+
+    const write = (dir: string, name: string, cwd: string) => {
+      const path = join(dir, name);
+      writeFileSync(
+        path,
+        `${JSON.stringify({ type: "session", version: 3, id: name, timestamp: new Date().toISOString(), cwd })}\n` +
+          `${JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: new Date().toISOString(), name })}\n`,
+      );
+      return path;
+    };
+    const alphaSession = write(alphaDir, "alpha-chat.jsonl", alpha);
+    write(betaDir, "beta-chat.jsonl", beta);
+
+    const listed = await (await api("/api/sessions")).json();
+    expect(listed.cwd).toBe(alpha);
+    expect(listed.sessions.map((session: any) => session.path)).toContain(alphaSession);
+    expect(listed.sessions.map((session: any) => session.path)).not.toContain(join(betaDir, "beta-chat.jsonl"));
+
+    const alphaGroup = listed.folders.find((folder: any) => folder.cwd === alpha);
+    const betaGroup = listed.folders.find((folder: any) => folder.cwd === beta);
+    expect(alphaGroup).toBeTruthy();
+    expect(betaGroup).toBeTruthy();
+    expect(alphaGroup.sessions[0].cwd).toBe(alpha);
+    // The active folder is listed first.
+    expect(listed.folders[0].cwd).toBe(alpha);
+  }, 30_000);
+
+  test("/api/open-session moves the child into that chat's folder first", async () => {
+    const beta = join(workDir, "beta");
+    const betaDir = defaultSessionDir(workDir, beta);
+    const betaSession = join(betaDir, "beta-chat.jsonl");
+
+    const opened = await api("/api/open-session", { method: "POST", body: JSON.stringify({ path: betaSession }) });
+    expect(opened.status).toBe(200);
+    const body = await opened.json();
+    expect(body.restarted).toBe(true);
+    expect(body.cwd).toBe(beta);
+
+    const bootstrap = await (await api("/api/bootstrap")).json();
+    expect(bootstrap.workspace).toBe(beta);
+    expect(bootstrap.state.sessionFile).toBe(betaSession);
+
+    const missing = await api("/api/open-session", {
+      method: "POST",
+      body: JSON.stringify({ path: join(betaDir, "nope.jsonl") }),
+    });
+    expect(missing.status).toBe(404);
+
+    // Back to the start, so the suite leaves the server where it found it.
+    const back = await api("/api/workspace", { method: "POST", body: JSON.stringify({ cwd: workDir }) });
+    expect((await back.json()).cwd).toBe(workDir);
+  }, 30_000);
 });
 
 describe("review regressions", () => {
