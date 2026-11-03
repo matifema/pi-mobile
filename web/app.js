@@ -48,7 +48,6 @@ const S = {
   tools: new Map(),
   openTools: new Set(),
   openRuns: new Set(),
-  closedRuns: new Set(),
   fleet: new Map(),
   fleetTimer: 0,
   fleetRefreshAt: 0,
@@ -63,6 +62,9 @@ const S = {
   nearBottom: true,
   loginShown: false,
   bootstrapRetries: 0,
+  started: false,
+  hiddenAt: 0,
+  lastEventAt: 0,
 };
 
 const ICONS = {
@@ -266,10 +268,18 @@ async function refreshHealth() {
   }
 }
 
-async function refreshBootstrap({ quiet = false } = {}) {
+let bootstrapTicket = 0;
+let bootstrapApplied = 0;
+
+async function refreshBootstrap({ quiet = false, keepLive = false } = {}) {
+  // Overlapping refreshes (resume + `open` + `agent_settled`) can land out of order; the newest
+  // request wins so an older response cannot overwrite fresher state or regress `lastSeq`.
+  const ticket = ++bootstrapTicket;
   try {
     const data = await api("GET", "/api/bootstrap");
-    applyBootstrap(data);
+    if (ticket < bootstrapApplied) return true;
+    bootstrapApplied = ticket;
+    applyBootstrap(data, { keepLive });
     void refreshHealth();
     hideBanner();
     // A child that is still loading extensions answers with empty commands/models.
@@ -293,13 +303,35 @@ async function refreshBootstrap({ quiet = false } = {}) {
   }
 }
 
-function applyBootstrap(data) {
+function hydrateTools(messages, { preserve = false } = {}) {
+  // Tool cards read their output from `S.tools`, which live events fill in. A fresh bootstrap
+  // (reload, resume) only has the persisted `toolResult` messages, so rebuild the map from them —
+  // otherwise every historical tool renders as `pending` with an empty body.
+  const next = preserve ? new Map(S.tools) : new Map();
+  for (const message of messages) {
+    if (!message || message.role !== "toolResult" || !message.toolCallId) continue;
+    const { text, images } = contentParts(message.content);
+    const existing = next.get(message.toolCallId) || {};
+    next.set(message.toolCallId, {
+      ...existing,
+      status: message.isError ? "error" : "done",
+      output: text || existing.output || "",
+      images: images.length ? images : existing.images || [],
+      details: message.details ?? existing.details,
+      durationMs: existing.durationMs ?? null,
+    });
+  }
+  S.tools = next;
+}
+
+function applyBootstrap(data, { keepLive = false } = {}) {
   if (!data) return;
   const previousSession = S.state.sessionFile;
   const nextSession = data.state?.sessionFile;
   if (previousSession && nextSession && previousSession !== nextSession) {
     S.tools.clear();
     S.openTools.clear();
+    S.openRuns.clear();
     S.fleet.clear();
   }
   S.state = { ...S.state, ...(data.state || {}) };
@@ -334,8 +366,11 @@ function applyBootstrap(data) {
       )
   );
   S.messages = [...incoming, ...optimistic];
+  hydrateTools(S.messages, { preserve: keepLive || S.streaming });
   hydrateFleet();
-  S.live = null;
+  // A resume refresh during a live turn must not erase deltas already on screen; pi still says
+  // it is streaming, so keep the partial and let the reconnected stream finish it.
+  if (!(keepLive && S.live && data.state?.isStreaming)) S.live = null;
   S.streaming = Boolean(S.state.isStreaming);
   S.piRunning = true;
   renderAll();
@@ -395,12 +430,21 @@ function bindUI() {
     autosize();
     syncViewport();
   });
-  window.addEventListener("online", () => showBanner("reconnecting…"));
+  window.addEventListener("online", () => {
+    showBanner("reconnecting…");
+    resumeStream({ force: true });
+  });
   window.addEventListener("offline", () => showBanner("offline"));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") resumeStream();
+    else noteHidden();
   });
-  window.addEventListener("pageshow", resumeStream);
+  window.addEventListener("pagehide", noteHidden);
+  // A bfcache restore brings the old DOM and a dead stream back; a normal load is handled by start().
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) resumeStream({ force: true });
+  });
+  window.addEventListener("focus", () => resumeStream());
 
   initDragDrop();
   initFileInputs();
@@ -414,15 +458,15 @@ async function start() {
   bindUI();
   if (S.mock) {
     initMock();
+    S.started = true;
     return;
   }
   registerServiceWorker();
   const ok = await refreshBootstrap();
-  if (ok) {
-    connectSSE();
-  } else if (!S.loginShown) {
-    window.setTimeout(start, 4000);
-  }
+  if (ok) connectSSE();
+  // Set last: `pageshow` fires during the first bootstrap and must not double-open the stream.
+  S.started = true;
+  if (!ok && !S.loginShown) window.setTimeout(start, 4000);
 }
 
 // --------------------------------------------------------------- rendering
@@ -638,18 +682,14 @@ function appendRunGroup(parent, segment) {
     }
   }
 
-  const running = group.querySelector('.tool[data-status="running"], .tool[data-status="pending"]');
-  group.open = S.openRuns.has(segment.key) || (Boolean(running) && !S.closedRuns.has(segment.key));
-  // Record only deliberate toggles; setting `.open` above also fires `toggle`.
+  // Collapsed by default, including while tools run: the one-line summary already reports
+  // "used 3 tools · 1 running" and stays live, so the phone keeps showing the conversation
+  // instead of a wall of output. Only a deliberate tap opens the run.
+  group.open = S.openRuns.has(segment.key);
   const remember = () =>
     setTimeout(() => {
-      if (group.open) {
-        S.openRuns.add(segment.key);
-        S.closedRuns.delete(segment.key);
-      } else {
-        S.openRuns.delete(segment.key);
-        S.closedRuns.add(segment.key);
-      }
+      if (group.open) S.openRuns.add(segment.key);
+      else S.openRuns.delete(segment.key);
     }, 0);
   summary.addEventListener("click", remember);
   summary.addEventListener("keydown", (event) => {
@@ -1119,9 +1159,10 @@ function paintToolCard(node, call, info, initial = false) {
   for (const image of info?.images || []) refs.imgs.append(imageThumb(image, 56));
 
   if (initial) {
-    setToolOpen(node, status === "running" || status === "error" || S.openTools.has(call.id));
+    // Errors open so a failure is visible; a running tool stays a one-line row until tapped.
+    setToolOpen(node, status === "error" || S.openTools.has(call.id));
   } else if (status !== previousStatus) {
-    if (status === "error" || status === "running") setToolOpen(node, true);
+    if (status === "error") setToolOpen(node, true);
     else if (status === "done") setToolOpen(node, S.openTools.has(call.id));
   }
 }
@@ -1312,9 +1353,15 @@ function scheduleLive() {
 // --------------------------------------------------------------- SSE events
 let eventSource = null;
 let sseBackoff = 1500;
+let reconnectTimer = 0;
+let lastResumeAt = 0;
+// How long the app may sit in the background before its stream is assumed dead on return.
+const RESUME_STALE_MS = 4000;
 
 function connectSSE() {
   if (S.mock || !("EventSource" in window)) return;
+  window.clearTimeout(reconnectTimer);
+  reconnectTimer = 0;
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -1348,6 +1395,14 @@ function connectSSE() {
   });
 }
 
+// Drop the current stream and open a new one right away. The server replays the records missed
+// while it was gone, so a reconnect alone recovers a turn that finished in the background.
+function reconnectStream() {
+  S.connected = false;
+  sseBackoff = 1500;
+  connectSSE();
+}
+
 // A 401 on /api/events means the cookie expired: bootstrap routes it to the login sheet instead
 // of retrying forever behind a "connection lost" banner.
 async function recoverStream() {
@@ -1358,21 +1413,38 @@ async function recoverStream() {
 }
 
 function scheduleReconnect() {
-  if (S.mock || S.loginShown) return;
+  if (S.mock || S.loginShown || reconnectTimer) return;
   const delay = sseBackoff;
   sseBackoff = Math.min(sseBackoff * 2, 30_000);
-  window.setTimeout(() => {
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = 0;
     if (!eventSource && !S.loginShown) connectSSE();
   }, delay);
 }
 
-// A phone resuming from sleep can hold a half-open EventSource; refresh and reopen on resume.
-function resumeStream() {
-  if (S.mock || S.loginShown) return;
-  if (S.connected) return;
-  refreshBootstrap({ quiet: true }).then((ok) => {
-    if (ok && !eventSource) connectSSE();
-  });
+// A phone that was suspended can hold an EventSource that still reports OPEN but never fires
+// `error` and never delivers another record (iOS does this on app switch and sleep). That was the
+// "chat is stuck until I reload" state: the turn had settled while we were away, so `streaming`
+// stayed true and no refresh was ever scheduled. Treat every return to the foreground as a
+// resumption: reopen the stream and re-read the authoritative state from the server.
+function resumeStream({ force = false } = {}) {
+  if (S.mock || S.loginShown || !S.started) return;
+  if (document.visibilityState === "hidden") return;
+  // `focus`, `visibilitychange` and `pageshow` often all fire for one app switch.
+  const now = Date.now();
+  if (now - lastResumeAt < 800) return;
+  lastResumeAt = now;
+  const hiddenFor = S.hiddenAt ? Date.now() - S.hiddenAt : 0;
+  S.hiddenAt = 0;
+  const alive = eventSource && eventSource.readyState === 1; // EventSource.OPEN
+  if (!alive || force || hiddenFor >= RESUME_STALE_MS) reconnectStream();
+  // Bootstrap is authoritative and cheap; `keepLive` keeps a partial answer on screen if pi is
+  // still streaming. It also clears a streaming flag that outlived its turn.
+  refreshBootstrap({ quiet: true, keepLive: true });
+}
+
+function noteHidden() {
+  if (document.visibilityState === "hidden") S.hiddenAt = Date.now();
 }
 
 function onEvent(event) {
@@ -1388,8 +1460,18 @@ function onEvent(event) {
 
 function onRecord(record, seq) {
   if (!record || typeof record.type !== "string") return;
-  if (record.type !== "resync" && seq && seq <= S.lastSeq) return;
+  // `seq` restarts at 1 when the server restarts, and the oldest retained record is replayed on a
+  // fresh connection. Tell the two apart with the server clock (`at`): a record whose sequence is
+  // behind ours but whose timestamp is ahead can only come from a new server process. Without
+  // this, a phone that reconnected after a restart silently dropped every later event.
+  const at = Number(record.at) || 0;
+  if (record.type !== "resync" && seq) {
+    const newerEpoch = at > 0 && at > S.lastEventAt;
+    if (seq <= S.lastSeq && !newerEpoch) return;
+    if (seq <= S.lastSeq) S.lastSeq = seq - 1;
+  }
   S.lastSeq = Math.max(S.lastSeq, seq || 0);
+  if (at) S.lastEventAt = Math.max(S.lastEventAt, at);
 
   switch (record.type) {
     case "resync":

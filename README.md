@@ -180,10 +180,11 @@ Anything the agent writes can be pulled down from the phone:
 ## Conversation rendering
 
 - **Tool runs collapse.** Consecutive assistant blocks that only think and call tools — with no
-  assistant text between them — render as one expandable line, e.g.
-  `thought 5 times · used 10 tools · 1 failed`. A run opens by itself while a tool is still
-  running (or after a failure), then collapses once the agent settles. Tapping the line toggles
-  it; the choice is remembered for that run.
+  assistant text between them — render as one line, e.g.
+  `thought 5 times · used 10 tools · 1 failed`, collapsed by default and kept live while a tool
+  runs (`· 2 running`). Tapping the line opens the run; the choice is remembered for that run, so
+  the phone keeps showing the conversation instead of a wall of tool output. A tool card inside a
+  run stays a one-line row too and opens on tap; only a failed tool opens by itself.
 - **`ask_user_question`** gets a native sheet: the question header and text (which the extension
   packs into the dialog title) are shown above the options, and `multiSelect` questions render
   checkbox rows with an optional custom answer. The sheet submits the `1,3; custom` form the
@@ -232,11 +233,14 @@ degrades to best-effort fields instead of failing, so the first render can be em
 `curl -s http://127.0.0.1:8787/healthz` (`piRunning`) and `journalctl --user -u pi-mobile -f`.
 The UI refetches bootstrap when pi becomes ready or a `resync` event arrives.
 
-**SSE reconnect after the phone sleeps.** The app reconnects to `/api/events` within ~3 s
-(`retry: 3000`); the server replays from `Last-Event-ID`. If more than the retained 2000 envelopes
-were missed, it sends one `resync` record and the client refetches `/api/bootstrap`. A server
-heartbeat (`: ping`) every 25 s keeps the connection alive. If a stale tab still looks wrong, reload
-it — bootstrap reconstructs the transcript from pi.
+**SSE reconnect after the phone sleeps.** Returning to the app (`visibilitychange`, `pageshow`,
+`focus` or `online`) reopens `/api/events` and refetches `/api/bootstrap`, because iOS can leave a
+backgrounded `EventSource` reporting `OPEN` while it never delivers another record — that was the
+"chat stuck until I reload" state. A reconnect alone replays the missed records; bootstrap is the
+backstop and also clears a `streaming` flag whose turn ended while the phone was asleep. Missed
+records beyond the retained 2000 envelopes arrive as one `resync`, and a server restart (which
+restarts `seq` at 1) is detected by its newer `at` timestamp, so the client resyncs instead of
+dropping every later event. A heartbeat (`: ping`) every 25 s keeps an idle connection alive.
 
 **Empty command list until ready.** `commands` in bootstrap come from pi's `get_commands`; until the
 child answers, the palette is empty. They appear after the child is ready and a bootstrap/resync

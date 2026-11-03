@@ -168,8 +168,8 @@ and code. Not a chat toy, not a dashboard. It must look deliberate at 390×844 a
 - Assistant text: 16px/1.62, max 68ch, paragraph spacing `.7em`.
 - Thinking: `<details>` with a one-line `thinking · 412 tok` summary in `--fg-faint`, italic body.
 - Tool card: `--bg-elev`, 1px `--line`, header row with tool icon + `name` + one-line arg summary
-  (`bash · bun test`, `edit · web/app.js`), status dot, duration; body collapsed after completion
-  (expandable), auto-expanded while running, monospace output max-height 320px scroll.
+  (`bash · bun test`, `edit · web/app.js`), status dot, duration; body collapsed by default and
+  opened on tap (a failed tool opens itself), monospace output max-height 320px scroll.
   Error state: `--err` left border 2px.
 - Code blocks: `--bg-elev`, mono 13px, copy button top-right, language label faint.
 - Composer: auto-growing textarea (max 6 rows), attach button, send button = accent filled circle,
