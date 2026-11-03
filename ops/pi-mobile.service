@@ -1,16 +1,17 @@
 [Unit]
 Description=pi-mobile — phone PWA for a pi coding session
-Documentation=file:///home/matifema/pi-mobile/README.md
+Documentation=file:///home/hos/pi-mobile/README.md
 
 [Service]
 Type=simple
-WorkingDirectory=/home/matifema/pi-mobile
-ExecStart=/home/matifema/.bun/bin/bun server/index.ts
+WorkingDirectory=/home/hos/pi-mobile
+ExecStart=/home/hos/.bun/bin/bun server/index.ts
 
-Environment=PORT=8787
+Environment=PORT=8788
 Environment=HOME=%h
-# A user unit starts with a minimal PATH. Both bun and pi (the PI_BIN default) live outside it.
-Environment=PATH=%h/.bun/bin:%h/.pi/agent/bin:/usr/local/bin:/usr/bin:/bin
+# A user unit starts with a minimal PATH. Both bun and pi (the PI_BIN default) live outside it, and
+# the managed pi release is a `#!/usr/bin/env node` script, so node must be on PATH too.
+Environment=PATH=%h/.bun/bin:%h/.pi/agent/bin:%h/.local/share/pi-node/current/bin:/usr/local/bin:/usr/bin:/bin
 
 Restart=on-failure
 RestartSec=3

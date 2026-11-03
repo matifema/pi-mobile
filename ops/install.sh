@@ -129,9 +129,25 @@ printf '\nLocal login URL (sets the session cookie, then redirects to /):\n'
 printf '  http://127.0.0.1:%s/api/login?token=%s\n' "$PORT" "$token"
 
 if dns="$(tailnet_dns_name)"; then
+  # A `tailscale serve` mapping for this port may live on a non-default HTTPS port (:8443, :8444…).
+  # Print the URL that is actually configured instead of always assuming 443.
+  serve_host="$dns"
+  serve_key="$(tailscale serve status --json 2>/dev/null | awk -v target="127.0.0.1:$PORT" '
+    /^    "[^"]+": \{$/ {
+      key = $0; sub(/^ *"/, "", key); sub(/": \{$/, "", key)
+      if (key !~ /\./) key = ""
+    }
+    key != "" && index($0, target) { print key; exit }
+  ')"
+  if [[ -n "$serve_key" ]]; then
+    serve_port="${serve_key##*:}"
+    [[ "$serve_port" == "443" ]] || serve_host="$dns:$serve_port"
+  fi
   printf '\nPhone login URL (open on a device in your tailnet):\n'
-  printf '  https://%s/api/login?token=%s\n' "$dns" "$token"
-  printf '\nIf tailscale serve is not configured yet: %s/ops/tailscale-serve.sh\n' "$REPO_DIR"
+  printf '  https://%s/api/login?token=%s\n' "$serve_host" "$token"
+  if [[ -z "$serve_key" ]]; then
+    printf '\nIf tailscale serve is not configured yet: %s/ops/tailscale-serve.sh\n' "$REPO_DIR"
+  fi
 else
   printf '\nTailscale is not reachable; once it is, run %s/ops/tailscale-serve.sh and open\n' "$REPO_DIR"
   printf '  https://<host>.<tailnet>.ts.net/api/login?token=%s\n' "$token"
