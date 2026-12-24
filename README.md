@@ -10,6 +10,15 @@ child. The server binds `127.0.0.1:8787`; `tailscale serve` terminates TLS and p
 tailnet only. The phone authenticates with a token that is exchanged for an HttpOnly cookie.
 The frozen HTTP/SSE contract lives in [SPEC.md](SPEC.md).
 
+<p>
+  <img src="shots/readme-chat.png" width="24%" alt="A chat on the phone: your message with two photos, pi's answer, a tool run and a working subagent">
+  <img src="shots/readme-files.png" width="24%" alt="An uploaded CSV file, and pi's answers with download buttons for a PDF and an image">
+  <img src="shots/readme-models.png" width="24%" alt="The model picker, with the current model selected">
+  <img src="shots/readme-light.png" width="24%" alt="The same chat in the light theme">
+</p>
+
+The screenshots show demo content.
+
 ## Why RPC mode instead of attaching to a TUI session
 
 There is no supported way to attach a second UI to a *running* TUI session. The experimental
