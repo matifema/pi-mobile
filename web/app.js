@@ -2,6 +2,7 @@
 // Plain ES module, no build step, no dependencies.
 
 import { renderMarkdown } from "./markdown.js";
+import { joinUploads, splitUploads } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
 const app = $("app");
@@ -81,6 +82,8 @@ const ICONS = {
   camera: '<svg viewBox="0 0 24 24"><path d="M4 8.5h3l1.5-2h7l1.5 2h3v10H4z"/><circle cx="12" cy="13.2" r="3"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5L14 17l2.5-2.5L20 18"/></svg>',
   switch: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V7A2.5 2.5 0 0 0 13 4.5H7A2.5 2.5 0 0 0 4.5 7v6A2.5 2.5 0 0 0 7 15.5h1.5"/></svg>',
+  chat: '<svg viewBox="0 0 24 24"><path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-7l-4.5 3.2V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/></svg>',
   download: '<svg viewBox="0 0 24 24"><path d="M12 4v9.5"/><path d="m7.8 9.8 4.2 4.2 4.2-4.2"/><path d="M5.5 19h13"/></svg>',
 };
 
@@ -385,9 +388,16 @@ function bindUI() {
   $("sessionBtn").addEventListener("click", openSessionsSheet);
   $("modelBtn").addEventListener("click", openModelSheet);
   $("ctxBtn").addEventListener("click", openContextSheet);
-  $("stateBtn").addEventListener("click", openContextSheet);
+  $("newBtn").addEventListener("click", () => openFolderSheet({ mode: "new" }));
+  $("emptyFolder").addEventListener("click", () => openFolderSheet({ mode: "folder" }));
+  $("emptyChats").addEventListener("click", openSessionsSheet);
+  $("emptyCommands").addEventListener("click", () => {
+    if (!input.value) input.value = "/";
+    input.focus({ preventScroll: true });
+    updateSendState();
+    updatePaletteFromInput();
+  });
   $("thinkingBtn").addEventListener("click", openThinkingSheet);
-  $("ctxPctBtn").addEventListener("click", openContextSheet);
   $("bannerRetry").addEventListener("click", () => {
     refreshBootstrap().then((ok) => ok && connectSSE());
   });
@@ -529,7 +539,7 @@ function contextPercent() {
 function renderHeader() {
   const title = sessionTitle();
   $("sessionName").textContent = title;
-  $("sessionSub").textContent = workspaceShort();
+  $("emptyPath").textContent = S.workspace ? workspaceShort() : "your home folder";
   document.title = title && title !== "pi mobile" ? `${title} · pi mobile` : "pi mobile";
 
   const chip = $("modelBtn");
@@ -542,30 +552,27 @@ function renderHeader() {
   const fill = $("ringFill");
   const offset = pct === null ? circumference : circumference * (1 - pct / 100);
   fill.style.strokeDashoffset = String(offset);
+  $("ctxPct").textContent = pct === null ? "" : `${Math.round(pct)}%`;
   ring.dataset.level = pct !== null && pct >= 90 ? "high" : "normal";
   ring.setAttribute("aria-label", pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`);
 }
 
 function renderStatus() {
-  const pct = contextPercent();
-  const thinking = S.state.thinkingLevel || "—";
-  const dot = $("statusDot");
-  dot.dataset.state = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
-  dot.setAttribute("aria-label", !S.piRunning ? "pi offline" : S.streaming ? "pi streaming" : "pi idle");
+  const state = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
+  app.dataset.state = state;
+  $("statusDot").dataset.state = state;
+  // Announced to screen readers; sighted users get the dot, the line and the subtitle.
+  $("stateBtn").textContent = state;
+  $("sessionSub").textContent = state === "offline" ? "pi is offline" : state === "streaming" ? "Working…" : workspaceShort();
 
-  const stateBtn = $("stateBtn");
-  stateBtn.textContent = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
-  stateBtn.dataset.live = S.streaming ? "true" : "false";
-  stateBtn.disabled = false;
-
-  $("modelStatus").textContent = modelLabel();
-  $("thinkingBtn").textContent = `think ${thinking}`;
-  $("ctxPctBtn").textContent = pct === null ? "ctx —" : `ctx ${Math.round(pct)}%`;
-  $("costItem").textContent = formatCost(S.stats.cost);
+  const level = S.state.thinkingLevel;
+  const thinkingBtn = $("thinkingBtn");
+  thinkingBtn.textContent = !level ? "Thinking" : level === "off" ? "No thinking" : `Think ${level}`;
+  thinkingBtn.setAttribute("aria-label", `Thinking level: ${level || "unknown"}`);
 
   const ext = $("extStatus");
   const entries = [...S.extStatus.values()].filter(Boolean);
-  ext.textContent = entries.join(" · ");
+  ext.textContent = entries.join("   ");
   ext.hidden = entries.length === 0;
 }
 
@@ -655,7 +662,7 @@ function updateRunGroup(group) {
   if (running) parts.push(`${running} running`);
   group.dataset.status = running ? "running" : failed ? "error" : "done";
   const summary = group.querySelector(".run-summary");
-  if (summary) summary.textContent = parts.join(" · ") || "activity";
+  if (summary) summary.textContent = parts.join(", ") || "activity";
 }
 
 function refreshRunGroup(node) {
@@ -741,31 +748,38 @@ function renderMessage(message) {
   }
 }
 
-function copyButton(getText, label = "copy") {
-  const button = h("button", { class: "msg-copy", type: "button" }, label);
+function copyButton(getText) {
+  const button = h("button", { class: "msg-copy", type: "button", "aria-label": "Copy message", html: ICONS.copy });
+  let timer = 0;
   button.addEventListener("click", async () => {
-    const ok = await copyText(getText());
-    if (ok) flashLabel(button, "copied");
+    if (!(await copyText(getText()))) return;
+    button.innerHTML = ICONS.check;
+    button.dataset.copied = "true";
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      button.innerHTML = ICONS.copy;
+      button.dataset.copied = "false";
+    }, 1300);
   });
   return button;
 }
 
 function footMeta(message) {
-  const parts = [];
-  if (message.role === "assistant" && message.model) parts.push(h("span", { text: message.model }));
-  const clock = formatClock(message.timestamp);
-  if (clock) parts.push(h("span", { text: clock }));
-  if (message.role === "assistant" && message.usage?.totalTokens) {
-    parts.push(h("span", { text: `${formatTokens(message.usage.totalTokens)} tok` }));
-  }
-  if (message.role === "assistant" && message.stopReason === "aborted") parts.push(h("span", { text: "stopped" }));
-  if (message.role === "assistant" && message.stopReason === "length") parts.push(h("span", { text: "truncated" }));
-  if (messageText(message).trim()) parts.push(copyButton(() => messageText(message)));
   const foot = h("div", { class: "msg-foot" });
-  parts.forEach((part, index) => {
-    if (index) foot.append(h("span", { class: "sep" }, "·"));
-    foot.append(part);
-  });
+  const assistant = message.role === "assistant";
+  if (messageText(message).trim()) foot.append(copyButton(() => messageText(message)));
+  const clock = formatClock(message.timestamp);
+  if (clock) foot.append(h("span", { text: clock }));
+  if (assistant && message.usage?.totalTokens) {
+    foot.append(h("span", { text: `${formatTokens(message.usage.totalTokens)} tokens` }));
+  }
+  // The composer already names the current model; only a different one is worth repeating.
+  const current = currentModel();
+  if (assistant && message.model && message.model !== (current?.id || current?.modelId)) {
+    foot.append(h("span", { class: "foot-model", text: message.model }));
+  }
+  if (assistant && message.stopReason === "aborted") foot.append(h("span", { text: "Stopped" }));
+  if (assistant && message.stopReason === "length") foot.append(h("span", { text: "Cut off at the length limit" }));
   return foot;
 }
 
@@ -773,10 +787,15 @@ function renderUserMessage(message) {
   const node = h("article", { class: "msg msg-user" });
   const images = messageImages(message);
   if (images.length) node.append(h("div", { class: "user-images" }, images.map((image) => imageThumb(image, 72))));
-  const text = messageText(message);
+  const { text, paths } = splitUploads(messageText(message));
+  if (paths.length) node.append(h("div", { class: "user-files" }, paths.map(fileLink)));
   if (text.trim()) node.append(h("div", { class: "bubble prose", html: renderMarkdown(text) }));
   node.append(footMeta(message));
   return node;
+}
+
+function fileLink(path) {
+  return h("a", { class: "file-link", href: downloadHref(path), download: basename(path), text: basename(path) });
 }
 
 function renderAssistantMessage(message) {
@@ -817,7 +836,7 @@ function thinkingBlock(text, live, tokens) {
   const summary = h("summary");
   const body = h("div", { class: "think-body" });
   body.textContent = text;
-  summary.textContent = `thinking · ${tokens || estimateTokens(text)} tok`;
+  summary.textContent = `Thought for ${formatTokens(tokens || estimateTokens(text))} tokens`;
   details.append(summary, body);
   return details;
 }
@@ -828,14 +847,14 @@ function estimateTokens(text) {
 
 const CUSTOM_LABELS = {
   "subagent-notify": "worker done",
-  "subagent-completion-unanswered": "worker · unanswered",
-  "subagent-completion-unhandled": "worker · unhandled",
+  "subagent-completion-unanswered": "worker, unanswered",
+  "subagent-completion-unhandled": "worker, unhandled",
   "subagent-incremental-child-notify": "worker",
   "subagent-wait-subscription": "worker",
-  "subagent-supervisor-blocked": "worker · blocked",
-  "subagent-supervisor-unanswered": "worker · unanswered",
-  "subagent_watchdog_clarification": "worker · needs input",
-  "subagent-watchdog-warning": "worker · warning",
+  "subagent-supervisor-blocked": "worker blocked",
+  "subagent-supervisor-unanswered": "worker, unanswered",
+  "subagent_watchdog_clarification": "worker needs input",
+  "subagent-watchdog-warning": "worker warning",
   "subagent-compaction-resume": "worker",
 };
 
@@ -853,7 +872,7 @@ function renderCustomMessage(message) {
 function renderCompactionSummary(message) {
   const details = h("details", { class: "notice-details" });
   details.append(
-    h("summary", { text: `context compacted · ${formatTokens(message.tokensBefore)} tokens before` }),
+    h("summary", { text: `Context compacted from ${formatTokens(message.tokensBefore)} tokens` }),
     h("div", { class: "prose", html: renderMarkdown(message.summary || "") })
   );
   return h("div", { class: "notice" }, details);
@@ -862,7 +881,7 @@ function renderCompactionSummary(message) {
 function renderBranchSummary(message) {
   const details = h("details", { class: "notice-details" });
   details.append(
-    h("summary", { text: "branch summary" }),
+    h("summary", { text: "Branch summary" }),
     h("div", { class: "prose", html: renderMarkdown(message.summary || "") })
   );
   return h("div", { class: "notice" }, details);
@@ -1237,7 +1256,7 @@ function createLiveBlock(block) {
   }
   if (block.type === "thinking") {
     const details = h("details", { class: "thinking", dataset: { live: "true" } });
-    const summary = h("summary", { text: "thinking" });
+    const summary = h("summary", { text: "Thinking" });
     const body = h("div", { class: "think-body" });
     details.append(summary, body);
     return { kind: "thinking", node: details, summary, body, text: null, tokens: -1 };
@@ -1270,7 +1289,7 @@ function updateLiveBlock(entry, block) {
     const tokens = estimateTokens(text);
     if (tokens !== entry.tokens) {
       entry.tokens = tokens;
-      entry.summary.textContent = `thinking · ${tokens} tok`;
+      entry.summary.textContent = `Thinking, ${formatTokens(tokens)} tokens`;
     }
     return;
   }
@@ -1300,7 +1319,7 @@ function syncLive() {
   if (!S.liveRoot) {
     const blocks = h("div", { class: "blocks" });
     const label = h("span", { text: "streaming" });
-    const foot = h("div", { class: "msg-foot" }, label, h("span", { class: "sep" }, "·"), copyButton(() => messageText(S.live)));
+    const foot = h("div", { class: "msg-foot" }, copyButton(() => messageText(S.live)), label);
     const root = h("article", { class: "msg msg-assistant is-live" }, blocks, foot);
     root._label = label;
     root._blocks = blocks;
@@ -1328,10 +1347,8 @@ function syncLive() {
   });
 
   const label = S.liveRoot._label;
-  const model = S.live.model || currentModel()?.name || "pi";
   const sessionUsage = S.live.usage;
-  const tokenText = sessionUsage?.totalTokens ? ` · ${formatTokens(sessionUsage.totalTokens)} tok` : "";
-  label.textContent = `${model}${tokenText}${S.streaming ? " · streaming" : ""}`;
+  label.textContent = sessionUsage?.totalTokens ? `${formatTokens(sessionUsage.totalTokens)} tokens` : "";
 
   if (S.nearBottom) transcript.scrollTop = transcript.scrollHeight;
 }
@@ -1776,8 +1793,15 @@ function handleMessageEnd(message) {
 
 // -------------------------------------------------------------- send / stop
 async function sendDraft(behavior) {
-  const text = input.value.trim();
-  const images = S.attachments.map((image) => ({ data: image.data, mimeType: image.mimeType }));
+  if (S.attachments.some((item) => item.file && !item.path)) {
+    showToast("Wait for the upload to finish, or remove the file.", "info");
+    return;
+  }
+  const uploads = S.attachments.filter((item) => item.file).map((item) => item.path);
+  const text = joinUploads(input.value.trim(), uploads);
+  const images = S.attachments
+    .filter((item) => !item.file)
+    .map((image) => ({ data: image.data, mimeType: image.mimeType }));
   // /api/prompt requires a non-empty message; images ride along with text.
   if (!text) return;
 
@@ -1897,7 +1921,9 @@ function openConflictSheet() {
 }
 
 function updateSendState() {
-  sendBtn.disabled = input.value.trim().length === 0;
+  const files = S.attachments.filter((item) => item.file);
+  const ready = files.every((item) => item.path);
+  sendBtn.disabled = !ready || (input.value.trim().length === 0 && files.length === 0);
   sendBtn.hidden = S.streaming;
   stopBtn.hidden = !S.streaming;
 }
@@ -2030,7 +2056,7 @@ function renderPalette() {
     h(
       "div",
       { class: "pal-head" },
-      h("span", { text: S.palette.query ? `match · ${S.palette.query}` : "all commands" }),
+      h("span", { text: S.palette.query ? `Commands matching “${S.palette.query}”` : "Commands" }),
       h("b", { text: String(flat.length) })
     )
   );
@@ -2128,6 +2154,8 @@ function initDockTracking() {
   const dock = $("dock");
   const observer = new ResizeObserver(() => {
     app.style.setProperty("--dock-h", `${Math.round(dock.offsetHeight)}px`);
+    // A growing dock (queue, workers, a longer draft) must not cover the newest message.
+    scrollToBottom();
   });
   observer.observe(dock);
   app.style.setProperty("--dock-h", `${Math.round(dock.offsetHeight)}px`);
@@ -2144,14 +2172,23 @@ function scrollToBottom(force) {
 const MAX_IMAGE_DIMENSION = 1568;
 const JPEG_QUALITY = 0.82;
 const MAX_ATTACHMENTS = 6;
+const MAX_FILES = 10;
+const MAX_FILE_BYTES = 500 * 1024 * 1024; // keep in step with server/uploads.ts
 
 let cameraInput = null;
 let libraryInput = null;
+let filesInput = null;
 
 function initFileInputs() {
   cameraInput = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true });
   libraryInput = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
-  document.body.append(cameraInput, libraryInput);
+  filesInput = h("input", { type: "file", multiple: true, hidden: true });
+  document.body.append(cameraInput, libraryInput, filesInput);
+  filesInput.addEventListener("change", () => {
+    // The Files picker always sends the original, photos included.
+    uploadFiles(Array.from(filesInput.files || []));
+    filesInput.value = "";
+  });
   for (const element of [cameraInput, libraryInput]) {
     element.addEventListener("change", () => {
       if (element.files && element.files.length) addFiles(element.files);
@@ -2175,19 +2212,30 @@ function openAttachSheet() {
     "button",
     { class: "row", type: "button" },
     h("span", { class: "row-icon", html: ICONS.image }),
-    h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Photo library" }), h("span", { class: "row-sub", text: "Choose from this device" }))
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Photo library" }), h("span", { class: "row-sub", text: "Sent smaller, so pi can look at them quickly" }))
   );
+  const files = h(
+    "button",
+    { class: "row", type: "button" },
+    h("span", { class: "row-icon", html: ICONS.file }),
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Files" }), h("span", { class: "row-sub", text: "Any type, original quality, up to 500 MB each" }))
+  );
+  files.addEventListener("click", () => {
+    closeSheet();
+    filesInput.click();
+  });
   library.addEventListener("click", () => {
     closeSheet();
     libraryInput.click();
   });
   openSheet({
-    title: "Attach image",
-    subtitle: "Resized to 1568px JPEG before it leaves the phone.",
+    title: "Attach",
+    subtitle: "Files are saved on your computer, where pi can open them.",
     body: [
       camera,
       library,
-      h("div", { class: "sheet-note", text: "You can also paste or drop an image anywhere in the app." }),
+      files,
+      h("div", { class: "sheet-note", text: "On a computer you can also paste or drop files here." }),
     ],
   });
 }
@@ -2196,7 +2244,7 @@ function onPaste(event) {
   if (S.sheet) return;
   const items = Array.from(event.clipboardData?.items || []);
   const files = items
-    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .filter((item) => item.kind === "file")
     .map((item) => item.getAsFile())
     .filter(Boolean);
   if (files.length) {
@@ -2239,9 +2287,11 @@ function initDragDrop() {
 }
 
 async function addFiles(fileList) {
-  const files = Array.from(fileList).filter((file) => file.type.startsWith("image/"));
+  const all = Array.from(fileList);
+  const files = all.filter((file) => file.type.startsWith("image/"));
+  uploadFiles(all.filter((file) => !file.type.startsWith("image/")));
   if (!files.length) return;
-  const room = MAX_ATTACHMENTS - S.attachments.length;
+  const room = MAX_ATTACHMENTS - S.attachments.filter((item) => !item.file).length;
   if (room <= 0) {
     showToast(`At most ${MAX_ATTACHMENTS} images per message.`, "warning");
     return;
@@ -2257,6 +2307,88 @@ async function addFiles(fileList) {
       showToast(error.message || "could not read image", "error");
     }
   }
+}
+
+function uploadFiles(files) {
+  for (const file of files) {
+    if (S.attachments.filter((item) => item.file).length >= MAX_FILES) {
+      showToast(`At most ${MAX_FILES} files per message.`, "warning");
+      break;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      showToast(`${file.name} is larger than 500 MB.`, "warning");
+      continue;
+    }
+    const item = { file, name: file.name, size: file.size, path: "", error: "", request: null, chip: null };
+    S.attachments.push(item);
+    startUpload(item);
+  }
+  renderAttachments();
+  updateSendState();
+}
+
+// XMLHttpRequest, because fetch cannot report upload progress.
+function startUpload(item) {
+  item.error = "";
+  if (S.mock) {
+    item.path = `/home/you/.pi-mobile/uploads/${item.name}`;
+    return;
+  }
+  const request = new XMLHttpRequest();
+  item.request = request;
+  const settle = (error) => {
+    item.request = null;
+    item.error = error;
+    if (!S.attachments.includes(item)) return;
+    if (error) showToast(`${item.name}: ${error}`, "error");
+    renderAttachments();
+    updateSendState();
+  };
+  request.upload.addEventListener("progress", (event) => {
+    if (event.lengthComputable && item.chip) {
+      item.chip.style.setProperty("--done", String(event.loaded / event.total));
+    }
+  });
+  request.addEventListener("load", () => {
+    let data = null;
+    try {
+      data = JSON.parse(request.responseText);
+    } catch {
+      // handled as a failed upload below
+    }
+    if (request.status === 200 && data?.path) {
+      item.path = data.path;
+      item.name = data.name;
+      settle("");
+      return;
+    }
+    settle(data?.error || "upload failed");
+    if (request.status === 401) showLogin();
+  });
+  request.addEventListener("error", () => settle("upload failed, check the connection"));
+  request.open("POST", `/api/upload?name=${encodeURIComponent(item.file.name)}`);
+  request.setRequestHeader("Content-Type", "application/octet-stream");
+  request.send(item.file);
+}
+
+function renderFileChip(item, remove) {
+  const state = item.error ? "failed" : item.path ? "done" : "uploading";
+  const detail = { failed: "Failed, tap to retry", done: formatBytes(item.size), uploading: "Uploading…" }[state];
+  const main = h(
+    state === "failed" ? "button" : "div",
+    { class: "attach-file-main", type: state === "failed" ? "button" : null },
+    h("span", { class: "attach-file-name", text: item.name }),
+    h("span", { class: "attach-file-sub", text: detail })
+  );
+  if (state === "failed") {
+    main.addEventListener("click", () => {
+      startUpload(item);
+      renderAttachments();
+      updateSendState();
+    });
+  }
+  item.chip = h("div", { class: "attach-file", dataset: { state } }, main, remove);
+  return item.chip;
 }
 
 async function prepareImage(file) {
@@ -2328,13 +2460,19 @@ function renderAttachments() {
   attachList.textContent = "";
   attachList.hidden = S.attachments.length === 0;
   S.attachments.forEach((image, index) => {
-    const remove = h("button", { class: "attach-remove", type: "button", "aria-label": "Remove image" }, "×");
+    const label = image.file ? `Remove ${image.name}` : "Remove image";
+    const remove = h("button", { class: "attach-remove", type: "button", "aria-label": label }, "×");
     remove.addEventListener("click", () => {
-      URL.revokeObjectURL(image.url);
-      S.attachments.splice(index, 1);
+      if (image.url) URL.revokeObjectURL(image.url);
+      S.attachments.splice(S.attachments.indexOf(image), 1);
+      image.request?.abort(); // the server deletes the partial file
       renderAttachments();
       updateSendState();
     });
+    if (image.file) {
+      attachList.append(renderFileChip(image, remove));
+      return;
+    }
     attachList.append(
       h(
         "div",
@@ -2748,7 +2886,7 @@ function renderSubagentNotice(message) {
     meta ? h("span", { class: "worker-notice-meta", text: meta }) : null
   );
   if (runs.length) {
-    const view = h("button", { class: "notice-view", type: "button" }, "view");
+    const view = h("button", { class: "notice-view", type: "button" }, "View");
     view.addEventListener("click", () => openFleetDetail(`async:${runs[0].runId}`));
     head.append(view);
   }
@@ -2756,7 +2894,7 @@ function renderSubagentNotice(message) {
   if (headline) node.append(h("div", { class: "worker-notice-line", text: oneLine(headline, 180) }));
   if (text) {
     const more = h("details", { class: "notice-details" });
-    more.append(h("summary", { text: "full report" }), h("div", { class: "prose", html: renderMarkdown(text) }));
+    more.append(h("summary", { text: "Full report" }), h("div", { class: "prose", html: renderMarkdown(text) }));
     node.append(more);
   }
   return node;
@@ -2935,6 +3073,7 @@ function sheetLoading(text = "loading…") {
 // -------------------------------------------------------------- pickers
 function openModelSheet() {
   const current = currentModel();
+  const currentId = current ? current.id || current.modelId : "";
   const body = h("div");
   if (!S.models.length) body.append(h("div", { class: "sheet-note", text: "No models were reported by pi." }));
   const byProvider = new Map();
@@ -2943,18 +3082,27 @@ function openModelSheet() {
     if (!byProvider.has(provider)) byProvider.set(provider, []);
     byProvider.get(provider).push(model);
   }
-  for (const [provider, models] of byProvider) {
-    body.append(h("div", { class: "sheet-section", text: provider }));
+  const providers = [...byProvider].sort(([a], [b]) => Number(b === current?.provider) - Number(a === current?.provider));
+  for (const [provider, models] of providers) {
+    const group = h("div", { class: "model-group" }, h("div", { class: "sheet-section sheet-section-path", text: provider }));
+    body.append(group);
+    models.sort((a, b) => Number((b.id || b.modelId) === currentId) - Number((a.id || a.modelId) === currentId));
     for (const model of models) {
       const id = model.id || model.modelId;
       const selected = current && current.provider === model.provider && (current.id || current.modelId) === id;
       const row = h(
         "button",
-        { class: "row", type: "button", "aria-selected": String(Boolean(selected)) },
+        {
+          class: "row",
+          type: "button",
+          "aria-selected": String(Boolean(selected)),
+          dataset: { search: `${provider} ${id} ${model.name || ""}`.toLowerCase() },
+        },
         h("span", { class: "row-main" },
           h("span", { class: "row-title", text: model.name || id }),
-          h("span", { class: "row-sub", text: `${model.provider}/${id}${model.contextWindow ? ` · ${formatTokens(model.contextWindow)} ctx` : ""}` })
+          h("span", { class: "row-sub", text: model.name && model.name !== id ? id : model.provider })
         ),
+        model.contextWindow ? h("span", { class: "row-side", text: `${formatTokens(model.contextWindow)}` }) : null,
         h("span", { class: "row-check", html: ICONS.check })
       );
       row.addEventListener("click", async () => {
@@ -2964,17 +3112,49 @@ function openModelSheet() {
           renderHeader();
           renderStatus();
           closeSheet();
-          showToast(`model · ${model.name || id}`, "success");
+          showToast(`Switched to ${model.name || id}`, "success");
           // The context window and thinking levels belong to the new model.
           window.setTimeout(() => refreshBootstrap({ quiet: true }), 250);
         } catch (error) {
           showToast(error.message || "could not switch model", "error");
         }
       });
-      body.append(row);
+      group.append(row);
     }
   }
-  openSheet({ title: "Model", subtitle: "Applies to the next turn.", body });
+  const parts = [body];
+  if (S.models.length > 8) {
+    const none = h("div", { class: "sheet-note", text: "No model matches that.", hidden: true });
+    const filter = h("input", {
+      class: "field model-filter",
+      type: "search",
+      placeholder: `Search ${S.models.length} models`,
+      "aria-label": "Search models",
+      autocomplete: "off",
+      autocapitalize: "off",
+      spellcheck: "false",
+      enterkeyhint: "search",
+      "data-no-autofocus": "1",
+    });
+    filter.addEventListener("input", () => {
+      const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const group of body.children) {
+        let any = false;
+        for (const row of group.querySelectorAll(".row")) {
+          const hit = words.every((word) => row.dataset.search.includes(word));
+          row.hidden = !hit;
+          if (hit) any = true;
+        }
+        group.hidden = !any;
+        if (any) shown += 1;
+      }
+      none.hidden = shown > 0;
+    });
+    parts.unshift(filter);
+    parts.push(none);
+  }
+  openSheet({ title: "Model", subtitle: "Used from your next message on.", body: parts });
 }
 
 function openThinkingSheet() {
@@ -3009,14 +3189,13 @@ function openContextSheet() {
   const tokens = S.stats.tokens || {};
   const body = h("div");
   body.append(
-    h("div", { class: "sheet-section", text: "context window" }),
     h("div", { class: "meter" }, h("span", { style: `width:${pct === null ? 0 : pct}%` })),
     h(
       "div",
       { class: "sheet-note" },
       pct === null
         ? "Usage not reported yet."
-        : `${formatTokens(usage.tokens)} of ${formatTokens(usage.contextWindow)} tokens · ${Math.round(pct)}% used`
+        : `${formatTokens(usage.tokens)} of ${formatTokens(usage.contextWindow)} tokens used (${Math.round(pct)}%)`
     ),
     h(
       "dl",
@@ -3031,7 +3210,7 @@ function openContextSheet() {
   body.append(h("div", { class: "sheet-note", text: S.state.sessionFile || workspaceShort() }));
   openSheet({
     title: "Context",
-    subtitle: `${modelLabel()} · thinking ${S.state.thinkingLevel || "—"}`,
+    subtitle: modelLabel(),
     body,
     actions: [
       { label: "Close", class: "btn", onClick: closeSheet },
@@ -3082,12 +3261,11 @@ function resetConversation() {
 
 function openSessionsSheet() {
   const state = openSheet({
-    title: "Sessions",
-    subtitle: workspaceShort(),
+    title: "Chats",
     body: sheetLoading("loading sessions…"),
     actions: [
       { label: "Close", class: "btn", onClick: closeSheet },
-      { label: "New session", class: "btn btn-primary", onClick: () => openFolderSheet({ mode: "new" }) },
+      { label: "New chat", class: "btn btn-primary", onClick: () => openFolderSheet({ mode: "new" }) },
     ],
   });
   api("GET", "/api/sessions")
@@ -3102,8 +3280,8 @@ function openSessionsSheet() {
         h(
           "span",
           { class: "row-main" },
-          h("span", { class: "row-title", text: "Workspace" }),
-          h("span", { class: "row-sub", text: `${workspaceShort()} · tap to change` })
+          h("span", { class: "row-title", text: "Working folder" }),
+          h("span", { class: "row-sub", text: `${workspaceShort()}, tap to change` })
         ),
         h("span", { class: "row-chev", text: "›" })
       );
@@ -3116,7 +3294,7 @@ function openSessionsSheet() {
         : [{ cwd: response?.cwd || S.workspace, dir: "", sessions: Array.isArray(response?.sessions) ? response.sessions : [] }];
       const total = folders.reduce((count, folder) => count + (folder.sessions?.length || 0), 0);
       if (!total) {
-        state.body.append(h("div", { class: "sheet-note", text: "No chats yet. New session starts one in this folder." }));
+        state.body.append(h("div", { class: "sheet-note", text: "No chats yet. New chat starts one in this folder." }));
         return;
       }
 
@@ -3125,7 +3303,7 @@ function openSessionsSheet() {
         state.body.append(
           h("div", {
             class: "sheet-section sheet-section-path",
-            text: `${shortPath(folder.cwd || basename(folder.dir))}${active ? " · current" : ""}`,
+            text: `${shortPath(folder.cwd || basename(folder.dir))}${active ? " (current folder)" : ""}`,
           })
         );
         for (const session of folder.sessions || []) {
@@ -3133,14 +3311,14 @@ function openSessionsSheet() {
           const row = h(
             "button",
             { class: "row", type: "button", "aria-selected": String(Boolean(current)) },
-            h("span", { class: "row-icon", html: ICONS.switch }),
+            h("span", { class: "row-icon", html: ICONS.chat }),
             h(
               "span",
               { class: "row-main" },
               h("span", { class: "row-title", text: session.name || basename(session.path).replace(/\.jsonl$/, "") }),
               h("span", { class: "row-sub", text: [relativeTime(session.mtime), formatBytes(session.size)].filter(Boolean).join(" · ") })
             ),
-            current ? h("span", { class: "row-badge", text: "current" }) : h("span", { class: "row-check", html: ICONS.check })
+            h("span", { class: "row-check", html: ICONS.check })
           );
           row.addEventListener("click", async () => {
             try {
@@ -3149,7 +3327,7 @@ function openSessionsSheet() {
               closeSheet();
               resetConversation();
               await refreshBootstrap({ quiet: true });
-              showToast(opened?.restarted ? "switched folder · chat opened" : "session switched", "success");
+              showToast(opened?.restarted ? "Chat opened in its folder" : "Chat opened", "success");
             } catch (error) {
               showToast(error.message || "could not switch session", "error");
             }
@@ -3184,7 +3362,7 @@ function openFolderSheet({ mode = "new" } = {}) {
   });
   const errorEl = h("p", { class: "field-error", hidden: true });
   const list = h("div", { class: "folder-list" }, sheetLoading("loading folders…"));
-  const goBtn = h("button", { class: "btn btn-go", type: "button", text: "go", "aria-label": "Open this path" });
+  const goBtn = h("button", { class: "btn btn-go", type: "button", text: "Open", "aria-label": "Open this path" });
   const sheet = openSheet({
     title: "Choose a folder",
     subtitle: mode === "new" ? "The new chat runs in this folder." : "Chats run in this folder from now on.",
@@ -3207,7 +3385,7 @@ function openFolderSheet({ mode = "new" } = {}) {
       "button",
       { class: "row", type: "button", disabled: !data.parent },
       h("span", { class: "row-chev", text: "↑" }),
-      h("span", { class: "row-main" }, h("span", { class: "row-title", text: "parent folder" }))
+      h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Parent folder" }))
     );
     if (data.parent) up.addEventListener("click", () => void load(data.parent));
     list.append(up);
@@ -3217,14 +3395,14 @@ function openFolderSheet({ mode = "new" } = {}) {
         "button",
         { class: "row", type: "button" },
         h("span", { class: "row-icon", html: ICONS.folder }),
-        h("span", { class: "row-main" }, h("span", { class: "row-title", text: "home" }), h("span", { class: "row-sub", text: "~" }))
+        h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Home" }), h("span", { class: "row-sub", text: "~" }))
       );
       home.addEventListener("click", () => void load(data.home));
       list.append(home);
     }
 
     const dirs = Array.isArray(data.dirs) ? data.dirs : [];
-    list.append(h("div", { class: "sheet-section", text: dirs.length ? `folders · ${dirs.length}` : "folders" }));
+    list.append(h("div", { class: "sheet-section", text: "folders" }));
     if (!dirs.length) list.append(h("div", { class: "sheet-note", text: "No subfolders here. Create the chat in this one." }));
     for (const dir of dirs) {
       const row = h(
@@ -3285,7 +3463,7 @@ function openFolderSheet({ mode = "new" } = {}) {
       closeSheet();
       resetConversation();
       await refreshBootstrap({ quiet: true });
-      showToast(mode === "new" ? `new session · ${shortPath(cwd)}` : `folder · ${shortPath(cwd)}`, "success");
+      showToast(mode === "new" ? `New chat in ${shortPath(cwd)}` : `Now working in ${shortPath(cwd)}`, "success");
     } catch (error) {
       state.busy = false;
       if (primary) primary.disabled = false;
@@ -3419,7 +3597,7 @@ function openDialog(dialog) {
     const previews = dialogPreviews(dialog.title);
     if (previews.length) {
       const box = h("details", { class: "dialog-previews" });
-      box.append(h("summary", { text: `previews · ${previews.length}` }));
+      box.append(h("summary", { text: previews.length === 1 ? "1 preview" : `${previews.length} previews` }));
       for (const preview of previews) {
         box.append(
           h(
@@ -3523,7 +3701,7 @@ function openDialog(dialog) {
       : asked.header || (multi ? "Choose one or more" : method === "select" ? "Choose an option" : "Extension request");
   openSheet({
     dialog: true,
-    kicker: `extension · ${multi ? "select" : method}`,
+    kicker: "pi is asking",
     title,
     body,
     actions,
@@ -3609,7 +3787,8 @@ function showLogin() {
   const field = h("input", {
     class: "field",
     type: "password",
-    placeholder: "token",
+    placeholder: "Token",
+    "aria-label": "Token",
     autocomplete: "current-password",
     "data-autofocus": "true",
   });
@@ -3624,7 +3803,7 @@ function showLogin() {
       closeSheet();
       start();
     } catch (error) {
-      errorEl.textContent = error.status === 401 ? "invalid token" : error.message || "sign in failed";
+      errorEl.textContent = error.status === 401 ? "That token isn’t right. Check that you copied all of it." : error.message || "sign in failed";
       errorEl.hidden = false;
       field.focus();
     }
@@ -3637,9 +3816,8 @@ function showLogin() {
   });
   openSheet({
     dialog: true,
-    kicker: "auth",
-    title: "Sign in",
-    subtitle: "Paste the token from ~/.pi-mobile/token.",
+    title: "Sign in to pi",
+    subtitle: "Paste the token stored in ~/.pi-mobile/token on your computer.",
     body: [field, errorEl],
     actions: [{ label: "Sign in", class: "btn btn-primary", onClick: submit }],
   });

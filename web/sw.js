@@ -1,11 +1,12 @@
 // pi mobile service worker — cache-first static shell, network-only API.
-const CACHE = "pi-mobile-v7";
+const CACHE = "pi-mobile-v9";
 const SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./markdown.js",
+  "./uploads.js",
   "./manifest.webmanifest",
   "./icons/icon.svg",
   "./icons/icon-180.png",
@@ -26,10 +27,16 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
-      .then(() => self.clients.claim())
+    (async () => {
+      const stale = (await caches.keys()).filter((key) => key !== CACHE);
+      await Promise.all(stale.map((key) => caches.delete(key)));
+      await self.clients.claim();
+      // The page that triggered an update was still drawn from the old cache: reload it once.
+      if (!stale.length) return;
+      // Not awaited: the reload itself waits for this worker to finish activating.
+      const pages = await self.clients.matchAll({ type: "window" });
+      for (const page of pages) page.navigate(page.url).catch(() => {});
+    })()
   );
 });
 

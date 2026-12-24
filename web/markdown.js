@@ -27,6 +27,14 @@ function inline(raw) {
   return out;
 }
 
+function percentDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function isLocalPath(value) {
   if (!value || value.startsWith("//")) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
@@ -38,14 +46,18 @@ function isLocalPath(value) {
 function formatText(plain) {
   let s = escapeHtml(plain);
 
-  // [label](https://…) and [label](path/to/file.pdf) — anything else stays literal text.
-  s = s.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (match, label, href) => {
-    const decoded = href.replace(/&amp;/g, "&");
+  // [label](https://…), [label](path/to/file.pdf) and [label](</path with spaces.pdf>) — anything
+  // else stays literal text.
+  s = s.replace(/\[([^\]]*)\]\((?:&lt;(.+?)&gt;|([^)\s]+))\)/g, (match, label, bracketed, bare) => {
+    const decoded = (bracketed ?? bare).replace(/&amp;/g, "&").replace(/&#39;/g, "'");
     if (/^https?:\/\//i.test(decoded)) {
       return `<a href="${escapeAttr(decoded)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     }
-    if (isLocalPath(decoded)) {
-      return `<a href="/api/file?path=${encodeURIComponent(decoded)}" class="file-link" download>${label}</a>`;
+    const path = percentDecode(decoded);
+    if (isLocalPath(path)) {
+      // Escape the emphasis characters too, or the rules below would rewrite the address.
+      const query = encodeURIComponent(path).replace(/_/g, "%5F").replace(/\*/g, "%2A");
+      return `<a href="/api/file?path=${query}" class="file-link" download>${label}</a>`;
     }
     return match;
   });

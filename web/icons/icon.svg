@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="pi mobile">
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#16181c"/>
-      <stop offset="1" stop-color="#08090b"/>
+      <stop offset="0" stop-color="#2f5bff"/>
+      <stop offset="1" stop-color="#2f5bff"/>
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="115" fill="url(#tile)"/>
-  <path d="M177 156 269 256 177 356" fill="none" stroke="#f2b544" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M300 356h92" stroke="#f2b544" stroke-width="42" stroke-linecap="round"/>
+  <path d="M177 156 269 256 177 356" fill="none" stroke="#ffffff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M300 356h92" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
 </svg>

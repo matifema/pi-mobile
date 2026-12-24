@@ -28,6 +28,9 @@ export interface BootstrapPayload {
   lastSeq: number;
 }
 
+// Tells the agent it is being used from a phone and how to hand files over.
+const PI_EXTENSION = join(import.meta.dir, "pi-extension.ts");
+
 const DEFAULT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const BOOTSTRAP_TIMEOUT = 8000;
 const CONNECT_TIMEOUT = 15000;
@@ -126,6 +129,8 @@ export class PiSupervisor {
       this.config.sessionDir,
       "--name",
       this.config.name,
+      "--extension",
+      PI_EXTENSION,
     ];
     if (this.config.approve) builtIn.push("--approve");
     const extra = this.config.extraArgs;

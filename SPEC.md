@@ -58,6 +58,7 @@ All success bodies include `ok: true` unless stated otherwise.
 | POST | `/api/switch-session` | `{path}` | `{ok:true}` |
 | POST | `/api/open-session` | `{path}` | `{ok:true, restarted, cwd}` (restarts the child in the session's own cwd first) |
 | POST | `/api/workspace` | `{cwd}` | `{ok:true, cwd, changed}` (restarts the pi child) |
+| POST | `/api/upload` | `?name=`, raw body ≤ 500 MB | `{ok:true, path, name, size}` (413 above the limit) |
 | GET | `/api/dirs` | `?path=&all=1` | `{ok:true, path, parent, home, dirs:[{name,path}], truncated}` |
 | POST | `/api/bash` | `{command}` | `{ok:true, output, exitCode, cancelled, truncated?}` |
 | GET | `/api/sessions` | – | `{ok:true, cwd, sessions:[{path,name,mtime,size,cwd}], folders:[{cwd,dir,sessions}]}` |
@@ -145,47 +146,46 @@ cwd: workspace
 
 ## Design system (web)
 
-Mood: **quiet terminal** — ink-dark, hairline structure, one warm accent, monospace only for meta
-and code. Not a chat toy, not a dashboard. It must look deliberate at 390×844 and at 1280×800.
+Redesigned 2026-12-24 at the owner's request; this replaces the amber "quiet terminal" look.
+Mood: true black, neutral greys, one cobalt accent. Sentence case, no all-caps labels, monospace
+only for code, paths and command output. It must look deliberate at 390×844 and at 1280×800.
+The tokens live at the top of `web/styles.css`.
 
 ```css
---bg:#0a0b0d; --bg-elev:#121417; --bg-elev-2:#181b1f;
---line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.16);
---fg:#e8e6e1; --fg-dim:#a8a49b; --fg-faint:#6f6b64;
---accent:#f2b544; --accent-ink:#1a1408;
---ok:#7fd1a8; --warn:#f2b544; --err:#f2756b; --info:#8ab4f8;
---radius:14px; --radius-sm:9px;
---font:"Inter var",system-ui,-apple-system,"Segoe UI",sans-serif;
---mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+--bg:#000000; --surface:#141414; --surface-2:#1f1f1f; --surface-3:#2c2c2c;
+--fg:#f4f4f4; --fg-dim:#b8b8b8; --fg-meta:#929292;
+--accent:#2f5bff; --accent-ink:#ffffff; --accent-text:#93aaff;
+--ok:#4fc78e; --warn:#e9b949; --err:#ff7a70;
 ```
 
-- Light theme via `prefers-color-scheme: light` (paper `#f6f4ef`, ink `#16161a`, same accent darkened to `#a9741a`).
-- Layout: sticky top bar (session name, model chip, context ring, status dot), scrolling transcript,
-  sticky composer with safe-area padding. `env(safe-area-inset-bottom)`.
-- Message bubbles: user = right-aligned, `--bg-elev-2`, no tail; assistant = full width, no bubble,
-  just text on `--bg`, separated by 24px. That asymmetry is the point.
+- Light theme via `prefers-color-scheme: light` (white, same accent at `#2450f0`).
+- Layout: one top bar (session name with state or folder under it, context % and ring, new chat),
+  scrolling transcript, composer with safe-area padding. While pi works, a thin line moves under
+  the top bar. `#stateBtn` stays as screen-reader text (`idle` / `streaming` / `offline`).
+- User messages: right-aligned cobalt bubble. Assistant: full width, no bubble, text on `--bg`.
 - User images render as 72×72 rounded thumbnails above the text; tap → fullscreen viewer.
-- Assistant text: 16px/1.62, max 68ch, paragraph spacing `.7em`.
-- Thinking: `<details>` with a one-line `thinking · 412 tok` summary in `--fg-faint`, italic body.
-- Tool card: `--bg-elev`, 1px `--line`, header row with tool icon + `name` + one-line arg summary
-  (`bash · bun test`, `edit · web/app.js`), status dot, duration; body collapsed by default and
-  opened on tap (a failed tool opens itself), monospace output max-height 320px scroll.
-  Error state: `--err` left border 2px.
-- Code blocks: `--bg-elev`, mono 13px, copy button top-right, language label faint.
-- Composer: auto-growing textarea (max 6 rows), attach button, send button = accent filled circle,
-  stop button replaces send while streaming. Placeholder `Message pi…`.
+- Assistant text: 16.5px/1.56, max 68ch. Footer: copy icon, time, tokens; the model only when it
+  is not the current one.
+- Thinking: `<details>` with a one-line `Thought for 412 tokens` summary.
+- Tool card: filled `--surface` row with icon, name, one-line arg summary and duration; a dot only
+  while pending, running or failed; body collapsed by default and opened on tap (a failed tool
+  opens itself), monospace output max-height 320px scroll.
+- Code blocks: `--surface`, mono 13.5px, copy button top-right.
+- Composer: auto-growing textarea (max 6 rows) with a bar below it: attach, model, thinking level,
+  send. Stop replaces send while streaming. Placeholder `Message pi`.
+- Model sheet: current model and provider first, search field above 8 models.
 - Command palette: typing `/` in composer opens a sheet above the composer listing commands grouped
   by source (Skills / Prompts / Extensions) with filtered fuzzy match; tapping inserts `/name `.
-- Status bar under top bar: model name, thinking level, context %, cost, `streaming` pulsing dot.
-- Dialogs: bottom sheet, accent border-top, large tap targets ≥44px, `confirm` = two buttons,
+- Dialogs: bottom sheet, large tap targets ≥44px, `confirm` = two buttons,
   `select` = option list, `input`/`editor` = textarea + submit. Never auto-dismiss.
 - Toasts: bottom, above composer, max 3, 4s, `notifyType` maps to color.
-- Motion: 180ms ease-out; respect `prefers-reduced-motion`.
+- Motion: under 200ms, transform and opacity only, no backdrop blur; respect `prefers-reduced-motion`.
 - No external fonts/CDNs (offline tailnet). Use system stacks; embed nothing.
 - Accessibility: focus-visible rings, `aria-live="polite"` transcript, labels on all icon buttons,
   ≥4.5:1 text contrast, no hover-only affordances.
-- PWA: `manifest.webmanifest` (name "pi mobile", standalone, theme `#0a0b0d`, icons 192/512 + maskable),
+- PWA: `manifest.webmanifest` (name "pi mobile", standalone, theme `#000000`, icons 192/512 + maskable),
   `sw.js` cache-first for static shell, network-only for `/api/*`, versioned cache name.
+  Bump the cache name with every shell change; an open page reloads itself once after the update.
   Icons: generate simple SVG + PNG with a script or hand-write PNG bytes; no external downloads.
 
 ## Acceptance

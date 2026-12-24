@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>pi mobile</title>
-<meta name="description" content="pi mobile — a quiet terminal for your phone">
+<meta name="description" content="Your pi coding sessions, on your phone">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f6f4ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="pi">
@@ -15,59 +15,54 @@
 <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
 <link rel="stylesheet" href="./styles.css">
+<link rel="modulepreload" href="./app.js">
+<link rel="modulepreload" href="./markdown.js">
+<link rel="modulepreload" href="./uploads.js">
 </head>
 <body>
 <div id="app">
   <header class="topbar">
     <div class="bar-inner">
       <button id="sessionBtn" class="session" type="button" aria-label="Switch session" aria-haspopup="dialog">
-        <span class="mark" aria-hidden="true">›</span>
-        <span class="session-text">
+        <span class="session-name-row">
           <span class="session-name" id="sessionName">pi mobile</span>
-          <span class="session-sub" id="sessionSub">connecting…</span>
+          <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
         </span>
-        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+        <span class="session-sub">
+          <span class="status-dot" id="statusDot" data-state="connecting" aria-hidden="true"></span>
+          <span id="sessionSub">Connecting…</span>
+        </span>
       </button>
-      <div class="topbar-right">
-        <button id="modelBtn" class="model-chip" type="button" aria-haspopup="dialog" aria-label="Choose model">—</button>
-        <button id="ctxBtn" class="ring" type="button" aria-haspopup="dialog" aria-label="Context usage">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle class="ring-track" cx="12" cy="12" r="9"></circle>
-            <circle class="ring-fill" id="ringFill" cx="12" cy="12" r="9"></circle>
-          </svg>
-        </button>
-        <span class="status-dot" id="statusDot" data-state="idle" role="img" aria-label="pi idle"></span>
-      </div>
+      <span class="sr-only" id="stateBtn" role="status">idle</span>
+      <button id="ctxBtn" class="ring" type="button" aria-haspopup="dialog" aria-label="Context usage">
+        <span class="ring-pct" id="ctxPct" aria-hidden="true"></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle class="ring-track" cx="12" cy="12" r="9"></circle>
+          <circle class="ring-fill" id="ringFill" cx="12" cy="12" r="9"></circle>
+        </svg>
+      </button>
+      <button id="newBtn" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="New chat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
     </div>
+    <div class="work-line" aria-hidden="true"></div>
   </header>
 
   <div class="banner" id="banner" role="status" hidden>
     <span class="banner-dot" aria-hidden="true"></span>
-    <span id="bannerText">reconnecting…</span>
-    <button id="bannerRetry" class="banner-retry" type="button">retry</button>
-  </div>
-
-  <div class="statusbar">
-    <div class="bar-inner">
-      <button id="stateBtn" class="status-item" type="button" aria-haspopup="dialog">idle</button>
-      <span class="status-item" id="modelStatus">—</span>
-      <button id="thinkingBtn" class="status-item" type="button" aria-haspopup="dialog">think —</button>
-      <button id="ctxPctBtn" class="status-item" type="button" aria-haspopup="dialog">ctx —</button>
-      <span class="status-item" id="costItem">—</span>
-      <span class="status-spacer"></span>
-      <span class="status-item status-ext" id="extStatus" hidden></span>
-    </div>
+    <span id="bannerText">Reconnecting…</span>
+    <button id="bannerRetry" class="banner-retry" type="button">Retry</button>
   </div>
 
   <main class="transcript" id="transcript" aria-live="polite" aria-relevant="additions text" aria-label="Conversation">
     <div class="thread" id="thread"></div>
-    <div class="empty" id="empty">
-      <div class="empty-mark" aria-hidden="true">›</div>
-      <h1>pi mobile</h1>
-      <p>Nothing here yet. Type a message, or <kbd>/</kbd> for commands.</p>
-      <div class="empty-hints">
-        <span>paste or drop an image</span>
-        <span>tap <strong>+</strong> to attach</span>
+    <div class="empty" id="empty" hidden>
+      <h1>What should pi work on?</h1>
+      <p>It runs in <span class="empty-path" id="emptyPath">your home folder</span></p>
+      <div class="empty-actions">
+        <button id="emptyFolder" type="button" aria-haspopup="dialog">Change folder</button>
+        <button id="emptyChats" type="button" aria-haspopup="dialog">Past chats</button>
+        <button id="emptyCommands" type="button">Commands</button>
       </div>
     </div>
   </main>
@@ -78,14 +73,25 @@
       <div class="queue" id="queue" hidden></div>
       <div class="attachments" id="attachments" hidden></div>
       <form class="composer" id="composer">
-        <button class="attach" id="attachBtn" type="button" aria-label="Attach image" title="Attach image" aria-haspopup="dialog">+</button>
-        <textarea id="input" rows="1" placeholder="Message pi…" aria-label="Message" enterkeyhint="send" autocomplete="off" autocapitalize="sentences"></textarea>
-        <button class="send" id="sendBtn" type="submit" aria-label="Send message">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.7 11.3 12 5l6.3 6.3"/></svg>
-        </button>
-        <button class="stop" id="stopBtn" type="button" aria-label="Stop response" hidden><span aria-hidden="true"></span></button>
+        <textarea id="input" rows="1" placeholder="Message pi" aria-label="Message" enterkeyhint="send" autocomplete="off" autocapitalize="sentences"></textarea>
+        <div class="composer-bar">
+          <button class="attach" id="attachBtn" type="button" aria-label="Attach photos or files" title="Attach" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11.2-8.1 8.1a5.2 5.2 0 0 1-7.4-7.4l8.3-8.2a3.5 3.5 0 0 1 4.9 4.9l-8.2 8.2a1.7 1.7 0 0 1-2.5-2.4l7.5-7.5"/></svg>
+          </button>
+          <button id="modelBtn" class="pill model-pill" type="button" aria-haspopup="dialog" aria-label="Choose model">—</button>
+          <button id="thinkingBtn" class="pill" type="button" aria-haspopup="dialog" aria-label="Thinking level">—</button>
+          <span class="bar-spacer"></span>
+          <button class="send" id="sendBtn" type="submit" aria-label="Send message">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.7 11.3 12 5l6.3 6.3"/></svg>
+          </button>
+          <button class="stop" id="stopBtn" type="button" aria-label="Stop response" hidden><span aria-hidden="true"></span></button>
+        </div>
       </form>
-      <div class="dock-meta"><span>⏎ send</span><span>⇧⏎ newline</span><span><kbd>/</kbd> commands</span></div>
+      <div class="dock-meta">
+        <span class="status-ext" id="extStatus" hidden></span>
+        <span class="bar-spacer"></span>
+        <span><kbd>Enter</kbd> to send</span><span><kbd>Shift Enter</kbd> for a new line</span><span><kbd>/</kbd> for commands</span>
+      </div>
     </div>
   </div>
 

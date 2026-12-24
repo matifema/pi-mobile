@@ -1,14 +1,14 @@
 // Hand-written PNG icon generator for pi mobile. No external assets.
-// Rasterizes a rounded tile + amber prompt glyph with 4x4 supersampling.
+// Rasterizes a rounded tile + white prompt glyph with 4x4 supersampling.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 
 const OUT = import.meta.dir;
 mkdirSync(OUT, { recursive: true });
 
-const BG_TOP = [0x16, 0x18, 0x1c];
-const BG_BOTTOM = [0x08, 0x09, 0x0b];
-const AMBER = [0xf2, 0xb5, 0x44];
+const BG_TOP = [0x2f, 0x5b, 0xff];
+const BG_BOTTOM = [0x2f, 0x5b, 0xff];
+const GLYPH = [0xff, 0xff, 0xff];
 
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
@@ -164,9 +164,9 @@ function render(size: number, maskable: boolean): Uint8Array {
         Math.round(BG_TOP[2] + (BG_BOTTOM[2] - BG_TOP[2]) * mix),
       ];
       const glyph = bgHits ? glyphHits / bgHits : 0;
-      rgba[index] = Math.round(bg[0] + (AMBER[0] - bg[0]) * glyph);
-      rgba[index + 1] = Math.round(bg[1] + (AMBER[1] - bg[1]) * glyph);
-      rgba[index + 2] = Math.round(bg[2] + (AMBER[2] - bg[2]) * glyph);
+      rgba[index] = Math.round(bg[0] + (GLYPH[0] - bg[0]) * glyph);
+      rgba[index + 1] = Math.round(bg[1] + (GLYPH[1] - bg[1]) * glyph);
+      rgba[index + 2] = Math.round(bg[2] + (GLYPH[2] - bg[2]) * glyph);
       rgba[index + 3] = Math.round(alpha * 255);
     }
   }
@@ -191,13 +191,13 @@ for (const [size, maskable] of targets) {
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="pi mobile">
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#16181c"/>
-      <stop offset="1" stop-color="#08090b"/>
+      <stop offset="0" stop-color="#2f5bff"/>
+      <stop offset="1" stop-color="#2f5bff"/>
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="115" fill="url(#tile)"/>
-  <path d="M177 156 269 256 177 356" fill="none" stroke="#f2b544" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M300 356h92" stroke="#f2b544" stroke-width="42" stroke-linecap="round"/>
+  <path d="M177 156 269 256 177 356" fill="none" stroke="#ffffff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M300 356h92" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
 </svg>
 `;
 writeFileSync(`${OUT}/icon.svg`, svg);

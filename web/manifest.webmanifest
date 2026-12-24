@@ -1,13 +1,13 @@
 {
   "name": "pi mobile",
   "short_name": "pi",
-  "description": "A quiet terminal for a pi coding session on your phone.",
+  "description": "Your pi coding sessions, on your phone.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0a0b0d",
-  "theme_color": "#0a0b0d",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "categories": ["developer", "productivity"],
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },

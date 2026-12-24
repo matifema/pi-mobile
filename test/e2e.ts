@@ -1,10 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { CLIENT_QUEUE_LIMIT, EventClient, EventHub } from "../server/rpc";
 import { PiSupervisor } from "../server/session";
 import { defaultSessionDir } from "../server/sessions";
+import piMobileExtension from "../server/pi-extension";
+import { MAX_UPLOAD_BYTES, safeUploadName } from "../server/uploads";
+import { renderMarkdown } from "../web/markdown.js";
+import { joinUploads, splitUploads } from "../web/uploads.js";
 
 const REPO = resolve(import.meta.dir, "..");
 const BUN = process.execPath;
@@ -529,6 +533,85 @@ describe("acceptance #1", () => {
     const anonymous = await fetch(`${BASE}/api/file?path=artifact.txt`);
     expect(anonymous.status).toBe(401);
   }, 15_000);
+
+  test("pi is started with the extension that says it is used through pi-mobile", async () => {
+    const argv = JSON.parse(readFileSync(join(defaultSessionDir(workDir!, workDir!), "argv.json"), "utf8")) as string[];
+    const extension = argv[argv.indexOf("--extension") + 1];
+    expect(extension).toBe(join(REPO, "server", "pi-extension.ts"));
+    expect(existsSync(extension)).toBe(true);
+  });
+
+  test("the extension adds its own prompt section and keeps the others", async () => {
+    const handlers: Record<string, (event: any) => any> = {};
+    piMobileExtension({ on: (name: string, handler: (event: any) => any) => (handlers[name] = handler) } as any);
+    const options: any = { sections: { mine: "kept" }, appendSystemPrompt: "also kept" };
+    const result = await handlers.before_agent_start({ systemPromptOptions: options });
+    expect(result?.systemPrompt).toBeUndefined();
+    expect(options.sections.mine).toBe("kept");
+    expect(options.appendSystemPrompt).toBe("also kept");
+    expect(options.sections.pi_mobile).toContain("pi-mobile");
+    expect(options.sections.pi_mobile).toContain("[report.pdf](/absolute/path/report.pdf)");
+    const bare: any = {};
+    await handlers.before_agent_start({ systemPromptOptions: bare });
+    expect(bare.sections.pi_mobile).toContain("pi-mobile");
+  });
+
+  test("uploads are saved privately, never overwrite, and download back unchanged", async () => {
+    const bytes = new Uint8Array(3 * 1024 * 1024).map((_, i) => (i * 31) % 251);
+    const send = (name: string, body: BodyInit, headers: Record<string, string> = authHeaders()) =>
+      fetch(`${BASE}/api/upload?name=${encodeURIComponent(name)}`, { method: "POST", headers, body });
+    const first = await send("my report (1).pdf", bytes);
+    expect(first.status).toBe(200);
+    const saved = await first.json();
+    const dir = join(workDir!, ".pi-mobile", "uploads");
+    expect(saved).toEqual({ ok: true, path: join(dir, "my_report_1_.pdf"), name: "my_report_1_.pdf", size: bytes.length });
+    expect(statSync(saved.path).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+
+    const second = await (await send("my report (1).pdf", "other")).json();
+    expect(second.path).toBe(join(dir, "my_report_1_-2.pdf"));
+
+    const back = await fetch(`${BASE}/api/file?path=${encodeURIComponent(saved.path)}`, { headers: authHeaders() });
+    expect(Buffer.from(await back.arrayBuffer()).equals(Buffer.from(bytes))).toBe(true);
+
+    const escape = await (await send("../../.ssh/authorized_keys", "x")).json();
+    expect(dirname(escape.path)).toBe(dir);
+    expect((await (await send("empty.txt", "")).json()).size).toBe(0);
+    expect((await send("a.txt", "x", {})).status).toBe(401);
+    expect((await fetch(`${BASE}/api/upload`, { method: "POST", headers: authHeaders(), body: "x" })).status).toBe(400);
+  }, 15_000);
+
+  test("upload names are safe on disk and in a shell", () => {
+    expect(safeUploadName("caffè 2026.csv")).toBe("caffè_2026.csv");
+    expect(safeUploadName("..")).toBe("file");
+    expect(safeUploadName(".env")).toBe("env");
+    expect(safeUploadName("a\n- /etc/passwd")).toBe("passwd");
+    expect(safeUploadName("C:\\x\\y.txt")).toBe("y.txt");
+    expect(safeUploadName("--help; rm.txt")).toBe("help_rm.txt");
+    const long = safeUploadName(`${"è".repeat(400)}.tar`);
+    expect(Buffer.byteLength(long)).toBeLessThanOrEqual(200);
+    expect(long).toEndWith(".tar");
+    expect(MAX_UPLOAD_BYTES).toBeGreaterThan(100 * 1024 * 1024);
+  });
+
+  test("uploaded paths travel in the message and split back out for display", () => {
+    const paths = ["/home/u/.pi-mobile/uploads/a.pdf", "/home/u/.pi-mobile/uploads/b.csv"];
+    expect(splitUploads(joinUploads("Compare these", paths))).toEqual({ text: "Compare these", paths });
+    expect(splitUploads(joinUploads("", paths))).toEqual({ text: "", paths });
+    expect(joinUploads("plain", [])).toBe("plain");
+    expect(splitUploads("plain")).toEqual({ text: "plain", paths: [] });
+    expect(splitUploads("Uploaded files:\n- /a\nmore words").paths).toEqual([]);
+  });
+
+  test("local links download files whose names have spaces or underscores", () => {
+    const href = (markdown: string) => /href="([^"]+)"/.exec(renderMarkdown(markdown))?.[1];
+    expect(href("[r](/tmp/my%20report.pdf)")).toBe("/api/file?path=%2Ftmp%2Fmy%20report.pdf");
+    expect(href("[r](</tmp/my report (1).pdf>)")).toBe("/api/file?path=%2Ftmp%2Fmy%20report%20(1).pdf");
+    expect(href("[r](/tmp/100%.txt)")).toBe("/api/file?path=%2Ftmp%2F100%25.txt");
+    expect(renderMarkdown("[r](_out_.pdf)")).not.toContain("<em>");
+    expect(renderMarkdown("[r](<javascript:alert(1)>)")).not.toContain("<a ");
+    expect(renderMarkdown("[site](https://example.com/a%20b)")).toContain('href="https://example.com/a%20b"');
+  });
 
   test("a malformed session cookie is 401, not 500", async () => {
     const malformed = await fetch(`${BASE}/api/bootstrap`, {

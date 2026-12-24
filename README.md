@@ -130,7 +130,7 @@ child in the new directory.
 
 ## Choosing a folder from the phone
 
-The app is not bound to one directory: the session sheet has a **Workspace** row and **New session**
+The app is not bound to one directory: the session sheet has a **Working folder** row and **New chat**
 asks where the chat should run.
 
 - **Browse.** `GET /api/dirs?path=…` lists the laptop's subdirectories (dotfolders hidden unless
@@ -175,7 +175,19 @@ Anything the agent writes can be pulled down from the phone:
   call carries a `path`/`file_path` argument;
 - markdown links to local paths (`[report](/tmp/report.pdf)`, `[x](report.pdf)`, `[x](~/out/x.pdf)`)
   become download links in assistant messages;
+- the agent knows this: `server/pi-extension.ts` is loaded into pi with `--extension` and adds a
+  prompt section saying that it is used from a phone, that files are handed over as such links, and
+  where uploads land. It leaves your own `APPEND_SYSTEM.md` and `AGENTS.md` in effect;
 - or hit `/api/file?path=<path>` directly (`&inline=1` to display instead of download).
+
+## Uploading files
+
+The paperclip offers camera, photo library and **Files**. Photos from the first two are resized and
+sent as images. Files of any type go to `POST /api/upload?name=…` as a raw body (500 MB each, 10 per
+message), are streamed to `~/.pi-mobile/uploads/` (folder `0700`, files `0600`), and never replace an
+earlier one: a second `a.pdf` becomes `a-2.pdf`. Spaces and shell characters in names become `_`.
+Their absolute paths are appended to the message under `Uploaded files:`, which the app shows as
+download links. Nothing is deleted automatically, so clear that folder when it grows.
 
 ## Conversation rendering
 
@@ -320,3 +332,8 @@ BASE=http://127.0.0.1:8787 TOKEN=$(cat ~/.pi-mobile/token) bun test/ui-integrati
 ```
 
 `PI_BIN_ARGS` is space-separated, so paths with spaces cannot be passed through it.
+
+## Contributors
+
+- [matifema](https://github.com/matifema), author
+- Claude (Anthropic's AI model): the December 2026 redesign, file uploads and the phone instructions for the agent

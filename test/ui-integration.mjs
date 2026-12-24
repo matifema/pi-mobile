@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // Dev-only end-to-end UI harness (not part of the runtime, not a bun test).
 // Drives a server that is already running with fake pi:
 //   PI_BIN=... PI_BIN_ARGS=test/fake-pi.ts PORT=8791 bun server/index.ts
@@ -119,6 +120,40 @@ await page.waitForTimeout(250);
 const lastUser = page.locator(".msg-user").last();
 check((await lastUser.locator(".thumb").count()) === 1, "attached image renders as a user thumbnail");
 await page.screenshot({ path: `${OUT}/app-mobile-image.png` });
+
+// Files: upload with the message, cancel, failure and retry, and download back.
+const files = page.locator('input[type="file"]').nth(2);
+const csv = Buffer.from("fruit,price\napple,2\n");
+await files.setInputFiles([
+  { name: "my prices.csv", mimeType: "text/csv", buffer: csv },
+  { name: "photo.png", mimeType: "image/png", buffer: png },
+  { name: "drop me.txt", mimeType: "text/plain", buffer: Buffer.from("x") },
+]);
+await page.waitForFunction(() => document.querySelectorAll('.attach-file[data-state="done"]').length === 3);
+check(!(await page.isDisabled("#sendBtn")), "a file can be sent without any text");
+await page.screenshot({ path: `${OUT}/app-mobile-files.png` });
+await page.click('.attach-remove[aria-label^="Remove drop_me"]');
+await page.click("#sendBtn");
+await settle(page);
+await page.waitForTimeout(250);
+const sent = page.locator(".msg-user").last();
+check((await sent.locator(".file-link").allTextContents()).every((name) => /^(my_prices|photo)(-\d+)?\.(csv|png)$/.test(name)), "uploaded files show as links by name");
+check((await sent.locator(".file-link").count()) === 2 && (await sent.locator(".bubble").count()) === 0, "a removed file is not sent and the path block is hidden");
+const [download] = await Promise.all([page.waitForEvent("download"), sent.locator(".file-link").first().click()]);
+check(readFileSync(await download.path()).equals(csv), "an uploaded file downloads back unchanged");
+await page.screenshot({ path: `${OUT}/app-mobile-files-sent.png` });
+await page.route("**/api/upload*", (route) => route.abort());
+await files.setInputFiles([{ name: "retry.txt", mimeType: "text/plain", buffer: Buffer.from("r") }]);
+await page.waitForSelector('.attach-file[data-state="failed"]');
+check(await page.isDisabled("#sendBtn"), "a failed upload blocks sending");
+await page.unroute("**/api/upload*");
+// The aborted request above is deliberate; its console line is not an app error.
+const expected = errors.findIndex((line) => line.includes("net::ERR_FAILED"));
+if (expected >= 0) errors.splice(expected, 1);
+await page.click(".attach-file-main");
+await page.waitForSelector('.attach-file[data-state="done"]');
+await page.click(".attach-remove");
+check((await page.locator(".attach-file").count()) === 0, "a failed upload can be retried and removed");
 
 await send(page, "__ask__");
 await page.waitForSelector(".sheet-root.open .sheet-dialog", { timeout: 15_000 });

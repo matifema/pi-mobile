@@ -15,6 +15,7 @@ function argValue(flag: string): string | undefined {
 const sessionDir = argValue("--session-dir") ?? join(process.cwd(), ".fake-pi-sessions");
 const initialName = argValue("--name") ?? "fake session";
 mkdirSync(sessionDir, { recursive: true });
+writeFileSync(join(sessionDir, "argv.json"), JSON.stringify(argv));
 
 let sessionId = "fake-session-0001";
 let sessionName = initialName;

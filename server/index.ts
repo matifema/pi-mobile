@@ -1,12 +1,13 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Auth } from "./auth";
 import { listDirectories } from "./dirs";
 import { RpcError } from "./rpc";
 import { PiSupervisor, resolveSupervisorConfig } from "./session";
 import { listSessionFolders, listSessions, readSessionCwd } from "./sessions";
 import { defaultWebRoot, serveStatic } from "./static";
+import { MAX_UPLOAD_BYTES, saveUpload, UploadTooLarge } from "./uploads";
 import packageJson from "../package.json" with { type: "json" };
 
 const VERSION = packageJson.version;
@@ -147,6 +148,7 @@ function normalizeImages(raw: unknown): NormalizedImage[] {
 }
 
 const config = resolveSupervisorConfig();
+const uploadsDir = join(process.env.PI_MOBILE_HOME || process.env.HOME || ".", ".pi-mobile", "uploads");
 const auth = new Auth();
 const supervisor = new PiSupervisor(config);
 supervisor.start();
@@ -155,6 +157,8 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: Number(process.env.PORT || 8787),
   idleTimeout: SERVER_IDLE_TIMEOUT,
+  // Only /api/upload may use this much; JSON routes keep their own MAX_BODY_BYTES.
+  maxRequestBodySize: MAX_UPLOAD_BYTES + 1024,
   async fetch(req) {
     try {
       const url = new URL(req.url);
@@ -377,6 +381,18 @@ const server = Bun.serve({
         };
         if (req.method === "HEAD") return new Response(null, { headers });
         return new Response(Bun.file(target), { headers });
+      }
+
+      // Raw body, not multipart: the file streams to disk without being held in memory.
+      if (path === "/api/upload" && req.method === "POST") {
+        const name = url.searchParams.get("name");
+        if (!name) return fail("name is required", 400);
+        try {
+          return json({ ok: true, ...(await saveUpload(req.body, name, uploadsDir)) });
+        } catch (error) {
+          if (error instanceof UploadTooLarge) return fail("file is larger than 500 MB", 413);
+          throw error;
+        }
       }
 
       if (path === "/api/sessions" && req.method === "GET") {
