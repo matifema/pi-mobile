@@ -1,14 +1,26 @@
 // Hand-written PNG icon generator for pi mobile. No external assets.
-// Rasterizes a rounded tile + white prompt glyph with 4x4 supersampling.
+// Draws pi's mark (three pieces on a 4x4 grid) on a near-black tile, with 4x4 supersampling.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 
 const OUT = import.meta.dir;
 mkdirSync(OUT, { recursive: true });
 
-const BG_TOP = [0x2f, 0x5b, 0xff];
-const BG_BOTTOM = [0x2f, 0x5b, 0xff];
-const GLYPH = [0xff, 0xff, 0xff];
+type Rgb = [number, number, number];
+const TILE: Rgb = [0x11, 0x11, 0x11];
+const CORAL: Rgb = [0xf0, 0x8f, 0x88];
+const BLUE: Rgb = [0x4d, 0x9a, 0xbf];
+const YELLOW: Rgb = [0xf1, 0xbe, 0x58];
+
+// The mark, one cell per grid square, exactly as on pi.dev.
+const MARK: (Rgb | null)[][] = [
+  [CORAL, CORAL, CORAL, null],
+  [BLUE, null, CORAL, null],
+  [BLUE, BLUE, null, YELLOW],
+  [BLUE, null, null, YELLOW],
+];
+
+type Kind = "any" | "maskable" | "monochrome";
 
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
@@ -105,99 +117,63 @@ function roundedInside(x: number, y: number, size: number, radius: number): bool
   return dx * dx + dy * dy <= radius * radius;
 }
 
-function segmentDistance(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
-  const vx = bx - ax;
-  const vy = by - ay;
-  const wx = px - ax;
-  const wy = py - ay;
-  const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / (vx * vx + vy * vy)));
-  const dx = px - (ax + t * vx);
-  const dy = py - (ay + t * vy);
-  return Math.hypot(dx, dy);
-}
-
-function render(size: number, maskable: boolean): Uint8Array {
+function render(size: number, kind: Kind): Uint8Array {
   const rgba = new Uint8Array(size * size * 4);
   const samples = 4;
   const radius = size * 0.225;
-  const scale = maskable ? 0.94 : 1;
-  const centerShift = (1 - scale) / 2;
-  const gx = (v: number) => (v * scale + centerShift) * size;
-
-  const chevron = [
-    [gx(0.345), gx(0.305), gx(0.525), gx(0.5)],
-    [gx(0.525), gx(0.5), gx(0.345), gx(0.695)],
-  ];
-  const bar = [gx(0.585), gx(0.695), gx(0.765), gx(0.695)];
-  const stroke = size * 0.086 * scale;
+  // Android crops maskable icons to a circle; the smaller mark stays inside it. Whole-pixel cells
+  // keep the edges sharp.
+  const cell = Math.round((size * (kind === "any" ? 0.54 : 0.46)) / 4);
+  const origin = Math.round((size - cell * 4) / 2);
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      let bgHits = 0;
-      let glyphHits = 0;
-      for (let sy = 0; sy < samples; sy++) {
-        for (let sx = 0; sx < samples; sx++) {
-          const px = x + (sx + 0.5) / samples;
-          const py = y + (sy + 0.5) / samples;
-          const inBg = maskable || roundedInside(px, py, size, radius);
-          if (!inBg) continue;
-          bgHits++;
-          let onGlyph = false;
-          for (const [ax, ay, bx, by] of chevron) {
-            if (segmentDistance(px, py, ax, ay, bx, by) <= stroke / 2) onGlyph = true;
-          }
-          if (segmentDistance(px, py, bar[0], bar[1], bar[2], bar[3]) <= stroke * 0.95 / 2) onGlyph = true;
-          if (onGlyph) glyphHits++;
-        }
-      }
-      const total = samples * samples;
-      const alpha = bgHits / total;
+      const row = Math.floor((y - origin) / cell);
+      const column = Math.floor((x - origin) / cell);
+      const piece = MARK[row]?.[column] ?? null;
       const index = (y * size + x) * 4;
-      if (alpha === 0) {
-        rgba[index + 3] = 0;
+      if (kind === "monochrome") {
+        if (piece) rgba.set([255, 255, 255, 255], index);
         continue;
       }
-      const mix = y / size * 0.55 + x / size * 0.45;
-      const bg = [
-        Math.round(BG_TOP[0] + (BG_BOTTOM[0] - BG_TOP[0]) * mix),
-        Math.round(BG_TOP[1] + (BG_BOTTOM[1] - BG_TOP[1]) * mix),
-        Math.round(BG_TOP[2] + (BG_BOTTOM[2] - BG_TOP[2]) * mix),
-      ];
-      const glyph = bgHits ? glyphHits / bgHits : 0;
-      rgba[index] = Math.round(bg[0] + (GLYPH[0] - bg[0]) * glyph);
-      rgba[index + 1] = Math.round(bg[1] + (GLYPH[1] - bg[1]) * glyph);
-      rgba[index + 2] = Math.round(bg[2] + (GLYPH[2] - bg[2]) * glyph);
-      rgba[index + 3] = Math.round(alpha * 255);
+      let hits = 0;
+      if (kind === "any") {
+        for (let sy = 0; sy < samples; sy++) {
+          for (let sx = 0; sx < samples; sx++) {
+            if (roundedInside(x + (sx + 0.5) / samples, y + (sy + 0.5) / samples, size, radius)) hits++;
+          }
+        }
+      } else hits = samples * samples;
+      if (hits) rgba.set([...(piece ?? TILE), Math.round((hits / (samples * samples)) * 255)], index);
     }
   }
   return rgba;
 }
 
-const targets = [
-  [192, false],
-  [512, false],
-  [180, false],
-  [192, true],
-  [512, true],
+const targets: [number, Kind][] = [
+  [192, "any"],
+  [512, "any"],
+  [180, "any"],
+  [192, "maskable"],
+  [512, "maskable"],
+  [512, "monochrome"],
 ];
 
-for (const [size, maskable] of targets) {
-  const png = encodePng(size, size, render(size, maskable));
-  const name = maskable ? `icon-${size}-maskable.png` : `icon-${size}.png`;
+for (const [size, kind] of targets) {
+  const png = encodePng(size, size, render(size, kind));
+  const name = kind === "any" ? `icon-${size}.png` : `icon-${size}-${kind}.png`;
   writeFileSync(`${OUT}/${name}`, png);
   console.log(`${name} · ${png.length} bytes`);
 }
 
+const hex = (color: Rgb) => `#${color.map((part) => part.toString(16).padStart(2, "0")).join("")}`;
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="pi mobile">
-  <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2f5bff"/>
-      <stop offset="1" stop-color="#2f5bff"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="115" fill="url(#tile)"/>
-  <path d="M177 156 269 256 177 356" fill="none" stroke="#ffffff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M300 356h92" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
+  <rect width="512" height="512" rx="115" fill="${hex(TILE)}"/>
+  <g transform="translate(118 118) scale(.492857)">
+    <path fill="${hex(CORAL)}" d="M420 280H280V140H0V0H420Z"/>
+    <path fill="${hex(BLUE)}" d="M140 560H0V140H140V280H280V420H140Z"/>
+    <path fill="${hex(YELLOW)}" d="M560 560H420V280H560Z"/>
+  </g>
 </svg>
 `;
 writeFileSync(`${OUT}/icon.svg`, svg);

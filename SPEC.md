@@ -23,7 +23,7 @@ names, field names, or event shapes. If something is genuinely impossible, write
 |---|---|
 | `server/index.ts`, `server/rpc.ts`, `server/session.ts`, `server/auth.ts`, `server/static.ts`, `server/sessions.ts` | server agent |
 | `test/fake-pi.ts`, `test/e2e.ts` | server agent |
-| `web/*` (index.html, app.js, styles.css, markdown.js, manifest.webmanifest, sw.js, icons/*) | web agent |
+| `web/*` (index.html, app.js, styles.css, markdown.js, highlight.js, uploads.js, manifest.webmanifest, sw.js, icons/*) | web agent |
 | `ops/*`, `README.md` | ops agent |
 
 `SPEC.md`, `package.json`, `.gitignore` are written by the orchestrator and are **read-only** to agents.
@@ -146,23 +146,28 @@ cwd: workspace
 
 ## Design system (web)
 
-Redesigned 2026-12-24 at the owner's request; this replaces the amber "quiet terminal" look.
-Mood: true black, neutral greys, one cobalt accent. Sentence case, no all-caps labels, monospace
-only for code, paths and command output. It must look deliberate at 390×844 and at 1280×800.
-The tokens live at the top of `web/styles.css`.
+Built from pi's own mark: three square pieces in three colours, and each colour has one job.
+Sentence case, no all-caps labels, monospace only for code, paths and command output. It must look
+deliberate at 390×844 and at 1280×800. The tokens live at the top of `web/styles.css`; the values
+are the ones pi.dev uses.
 
-```css
---bg:#000000; --surface:#141414; --surface-2:#1f1f1f; --surface-3:#2c2c2c;
---fg:#f4f4f4; --fg-dim:#b8b8b8; --fg-meta:#929292;
---accent:#2f5bff; --accent-ink:#ffffff; --accent-text:#93aaff;
---ok:#4fc78e; --warn:#e9b949; --err:#ff7a70;
-```
+| Colour | Dark | Light | Job |
+|---|---|---|---|
+| Blue | `#4d9abf` | `#2a6581` | you, and anything you tap |
+| Yellow | `#f1be58` | `#795805` (text) | pi is working |
+| Coral | `#f08f88` | `#a42c2d` (text) | pi is asking, or something failed |
 
-- Light theme via `prefers-color-scheme: light` (white, same accent at `#2450f0`).
+- Neutrals: `#111111` with `#f6f6f6` text; light is `#fcfcfc` with `#111111` text.
+- Corners follow the mark: 6, 10, 14 and 20px. No pills.
+- The mark is the status light: grey while offline or connecting, and at the end of the chat its
+  pieces light in turn while pi works. Besides it, only the small "running" squares blink.
+- Sheets close by dragging the title down, with the back gesture, or with the close button. Questions
+  from pi ignore drag and back, so a stray gesture never answers them.
+- Code uses pi.dev's code colours (`web/highlight.js`). Colouring must never change the text.
 - Layout: one top bar (session name with state or folder under it, context % and ring, new chat),
-  scrolling transcript, composer with safe-area padding. While pi works, a thin line moves under
-  the top bar. `#stateBtn` stays as screen-reader text (`idle` / `streaming` / `offline`).
-- User messages: right-aligned cobalt bubble. Assistant: full width, no bubble, text on `--bg`.
+  scrolling transcript, composer with safe-area padding. An arrow above the composer returns to the
+  newest message. `#stateBtn` stays as screen-reader text (`idle` / `streaming` / `offline`).
+- User messages: right-aligned blue bubble. Assistant: full width, no bubble, text on `--bg`.
 - User images render as 72×72 rounded thumbnails above the text; tap → fullscreen viewer.
 - Assistant text: 16.5px/1.56, max 68ch. Footer: copy icon, time, tokens; the model only when it
   is not the current one.
@@ -178,12 +183,12 @@ The tokens live at the top of `web/styles.css`.
   by source (Skills / Prompts / Extensions) with filtered fuzzy match; tapping inserts `/name `.
 - Dialogs: bottom sheet, large tap targets ≥44px, `confirm` = two buttons,
   `select` = option list, `input`/`editor` = textarea + submit. Never auto-dismiss.
-- Toasts: bottom, above composer, max 3, 4s, `notifyType` maps to color.
-- Motion: under 200ms, transform and opacity only, no backdrop blur; respect `prefers-reduced-motion`.
+- Toasts: under the top bar, max 3, 4s, `notifyType` maps to color.
+- Motion: under 200ms (340ms for a sheet opening), transform and opacity only, no backdrop blur; respect `prefers-reduced-motion`.
 - No external fonts/CDNs (offline tailnet). Use system stacks; embed nothing.
 - Accessibility: focus-visible rings, `aria-live="polite"` transcript, labels on all icon buttons,
   ≥4.5:1 text contrast, no hover-only affordances.
-- PWA: `manifest.webmanifest` (name "pi mobile", standalone, theme `#000000`, icons 192/512 + maskable),
+- PWA: `manifest.webmanifest` (name "pi mobile", standalone, theme `#111111`, icons 192/512 + maskable + monochrome),
   `sw.js` cache-first for static shell, network-only for `/api/*`, versioned cache name.
   Bump the cache name with every shell change; an open page reloads itself once after the update.
   Icons: generate simple SVG + PNG with a script or hand-write PNG bytes; no external downloads.

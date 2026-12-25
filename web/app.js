@@ -19,6 +19,7 @@ const fleetEl = $("fleet");
 const paletteEl = $("palette");
 const sheetRoot = $("sheetRoot");
 const toastsEl = $("toasts");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const viewer = $("viewer");
 const viewerImg = $("viewerImg");
 const banner = $("banner");
@@ -82,6 +83,8 @@ const ICONS = {
   camera: '<svg viewBox="0 0 24 24"><path d="M4 8.5h3l1.5-2h7l1.5 2h3v10H4z"/><circle cx="12" cy="13.2" r="3"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5L14 17l2.5-2.5L20 18"/></svg>',
   switch: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 19V5.5M6.2 11.3 12 5.5l5.8 5.8"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V7A2.5 2.5 0 0 0 13 4.5H7A2.5 2.5 0 0 0 4.5 7v6A2.5 2.5 0 0 0 7 15.5h1.5"/></svg>',
   chat: '<svg viewBox="0 0 24 24"><path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-7l-4.5 3.2V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/></svg>',
   download: '<svg viewBox="0 0 24 24"><path d="M12 4v9.5"/><path d="m7.8 9.8 4.2 4.2 4.2-4.2"/><path d="M5.5 19h13"/></svg>',
@@ -426,7 +429,13 @@ function bindUI() {
 
   transcript.addEventListener("scroll", () => {
     S.nearBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 140;
+    updateJump();
   }, { passive: true });
+  $("jumpBtn").addEventListener("click", () => {
+    S.nearBottom = true;
+    transcript.scrollTo({ top: transcript.scrollHeight, behavior: reducedMotion.matches ? "auto" : "smooth" });
+    updateJump();
+  });
 
   transcript.addEventListener("click", onTranscriptClick);
   viewer.addEventListener("click", (event) => {
@@ -498,7 +507,10 @@ function sessionTitle() {
 }
 
 function workspaceShort() {
-  return S.workspace ? shortPath(S.workspace) : "no workspace";
+  if (!S.workspace) return "no workspace";
+  const path = shortPath(S.workspace);
+  // The end of a long path is the part that says where you are.
+  return path.length > 34 ? `…/${path.split("/").slice(-2).join("/")}` : path;
 }
 
 /** `/home/mat/x` → `~/x`, so long paths fit a phone's sheet header. */
@@ -560,8 +572,8 @@ function renderHeader() {
 function renderStatus() {
   const state = !S.piRunning ? "offline" : S.streaming ? "streaming" : "idle";
   app.dataset.state = state;
-  $("statusDot").dataset.state = state;
-  // Announced to screen readers; sighted users get the dot, the line and the subtitle.
+  $("waiting").hidden = state !== "streaming";
+  // Announced to screen readers; sighted users get the logo and the subtitle.
   $("stateBtn").textContent = state;
   $("sessionSub").textContent = state === "offline" ? "pi is offline" : state === "streaming" ? "Working…" : workspaceShort();
 
@@ -598,6 +610,7 @@ function renderTranscript() {
   } else {
     transcript.scrollTop = previousScroll;
   }
+  updateJump();
 }
 
 function isSilentAssistant(message) {
@@ -1055,7 +1068,7 @@ function workerPanel(call, info, node) {
       h("span", { class: "worker-agent", text: agent }),
       h("span", { class: "worker-state", text: state.label }),
       h("span", { class: "worker-meta", text: meta }),
-      h("span", { class: "worker-chev", text: "›", "aria-hidden": "true" })
+      h("span", { class: "worker-chev", html: ICONS.chevron, "aria-hidden": "true" })
     );
     const body = h("div", { class: "worker-body" });
     body.hidden = !open.has(index);
@@ -2161,6 +2174,13 @@ function initDockTracking() {
   app.style.setProperty("--dock-h", `${Math.round(dock.offsetHeight)}px`);
 }
 
+function updateJump() {
+  const away = !S.nearBottom && !transcript.classList.contains("is-empty");
+  const button = $("jumpBtn");
+  button.classList.toggle("show", away);
+  button.tabIndex = away ? 0 : -1;
+}
+
 function scrollToBottom(force) {
   if (!force && !S.nearBottom) return;
   requestAnimationFrame(() => {
@@ -2732,7 +2752,7 @@ function renderFleet() {
     { class: "fleet-card", type: "button", "aria-haspopup": "dialog" },
     h("span", { class: "fleet-dot", dataset: { state: active.length ? "running" : "done" } }),
     h("span", { class: "fleet-main" }, h("span", { class: "fleet-title", text: title }), h("span", { class: "fleet-sub", text: names })),
-    h("span", { class: "fleet-chev", text: "›", "aria-hidden": "true" })
+    h("span", { class: "fleet-chev", html: ICONS.chevron, "aria-hidden": "true" })
   );
   button.addEventListener("click", openFleetSheet);
   fleetEl.append(button);
@@ -2778,7 +2798,7 @@ function paintFleetList(state) {
         h("span", { class: "row-sub", text: fleetMeta(run) || "no activity yet" }),
         run.task ? h("span", { class: "fleet-task", text: oneLine(run.task, 120) }) : null
       ),
-      h("span", { class: "row-chev", text: "›", "aria-hidden": "true" })
+      h("span", { class: "row-chev", html: ICONS.chevron, "aria-hidden": "true" })
     );
     row.addEventListener("click", () => openFleetDetail(run.key));
     state.body.append(row);
@@ -2942,13 +2962,25 @@ function onTranscriptClick(event) {
   }
 }
 
+// Android's back gesture should close what is on top, not leave the app.
+function watchBack(close) {
+  if (!("CloseWatcher" in window)) return null;
+  const watcher = new CloseWatcher();
+  watcher.onclose = close;
+  return watcher;
+}
+
+let viewerWatcher = null;
 function openViewer(src) {
   viewerImg.src = src;
   viewer.hidden = false;
+  viewerWatcher = watchBack(closeViewer);
   $("viewerClose").focus({ preventScroll: true });
 }
 
 function closeViewer() {
+  viewerWatcher?.destroy();
+  viewerWatcher = null;
   viewer.hidden = true;
   viewerImg.removeAttribute("src");
 }
@@ -2975,10 +3007,14 @@ function closeSheet() {
   const root = sheetRoot;
   const current = S.sheet;
   S.sheet = null;
+  current?.watcher?.destroy();
   S.sheetGen += 1;
   const generation = S.sheetGen;
   if (!root.childElementCount) return;
   root.classList.remove("open");
+  // A sheet that was dragged continues from where the finger left it.
+  current?.sheet.style.removeProperty("transform");
+  current?.sheet.classList.remove("dragging");
   window.setTimeout(() => {
     if (generation === S.sheetGen && !S.sheet) root.textContent = "";
   }, 200);
@@ -2992,18 +3028,24 @@ function closeSheet() {
   window.setTimeout(queueDialogs, 230);
 }
 
-function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
+function openSheet({ title, subtitle, kicker, body, actions, logo = false, dialog = false }) {
   closeSheet();
   const root = sheetRoot;
   root.textContent = "";
   root.classList.remove("open");
 
   const headings = h("div", { class: "sheet-headings" });
+  if (logo) {
+    const mark = $("mark").cloneNode(true);
+    mark.removeAttribute("id");
+    headings.append(mark);
+  }
   if (kicker) headings.append(h("div", { class: "dialog-kicker", text: kicker }));
   headings.append(h("h2", { class: "sheet-title", id: "sheetTitle", text: title }));
   if (subtitle) headings.append(h("p", { class: "sheet-sub", text: subtitle }));
 
   const head = h("div", { class: "sheet-head" }, headings);
+  if (!dialog) head.append(h("div", { class: "sheet-grip", "aria-hidden": "true" }));
   let closeBtn = null;
   if (!dialog) {
     closeBtn = h("button", { class: "sheet-close", type: "button", "aria-label": "Close" }, h("span", { html: ICONS.x }));
@@ -3019,7 +3061,6 @@ function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
     "aria-modal": "true",
     "aria-labelledby": "sheetTitle",
   });
-  if (!dialog) sheet.append(h("div", { class: "sheet-grip" }));
   sheet.append(head);
   if (body) sheet.append(bodyEl);
 
@@ -3038,8 +3079,10 @@ function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
 
   root.append(scrim, sheet);
   const previous = document.activeElement;
-  const state = { sheet, body: bodyEl, close: closeSheet, previous, dialog };
+  // Questions from pi stay put: a stray back gesture must not answer them.
+  const state = { sheet, body: bodyEl, close: closeSheet, previous, dialog, watcher: dialog ? null : watchBack(closeSheet) };
   S.sheet = state;
+  if (!dialog) dragToClose(sheet, head, scrim);
 
   if (closeBtn) closeBtn.addEventListener("click", closeSheet);
   sheet.addEventListener("keydown", trapSheetFocus);
@@ -3064,6 +3107,49 @@ function openSheet({ title, subtitle, kicker, body, actions, dialog = false }) {
   }, 40);
 
   return state;
+}
+
+// The handle and title pull the sheet down, like any native bottom sheet.
+function dragToClose(sheet, head, scrim) {
+  let startY = 0;
+  let lastY = 0;
+  let lastAt = 0;
+  let speed = 0;
+  let pointer = null;
+  const down = (event) => {
+    if (event.button || event.target.closest("button, input, a") || window.innerWidth >= 720) return;
+    pointer = event.pointerId;
+    startY = lastY = event.clientY;
+    lastAt = event.timeStamp;
+    speed = 0;
+    head.setPointerCapture?.(pointer);
+  };
+  const move = (event) => {
+    if (event.pointerId !== pointer) return;
+    const distance = Math.max(0, event.clientY - startY);
+    speed = (event.clientY - lastY) / Math.max(1, event.timeStamp - lastAt);
+    lastY = event.clientY;
+    lastAt = event.timeStamp;
+    sheet.classList.add("dragging");
+    sheet.style.transform = `translateY(${distance}px)`;
+    scrim.style.opacity = String(Math.max(0, 1 - distance / sheet.offsetHeight));
+  };
+  const up = (event) => {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    const distance = lastY - startY;
+    scrim.style.removeProperty("opacity");
+    if (event.type === "pointerup" && (distance > sheet.offsetHeight * 0.32 || (distance > 24 && speed > 0.55))) {
+      closeSheet();
+      return;
+    }
+    sheet.classList.remove("dragging");
+    sheet.style.removeProperty("transform");
+  };
+  head.addEventListener("pointerdown", down);
+  head.addEventListener("pointermove", move);
+  head.addEventListener("pointerup", up);
+  head.addEventListener("pointercancel", up);
 }
 
 function sheetLoading(text = "loading…") {
@@ -3283,7 +3369,7 @@ function openSessionsSheet() {
           h("span", { class: "row-title", text: "Working folder" }),
           h("span", { class: "row-sub", text: `${workspaceShort()}, tap to change` })
         ),
-        h("span", { class: "row-chev", text: "›" })
+        h("span", { class: "row-chev", html: ICONS.chevron })
       );
       folderRow.addEventListener("click", () => openFolderSheet({ mode: "folder" }));
       state.body.append(folderRow);
@@ -3384,7 +3470,7 @@ function openFolderSheet({ mode = "new" } = {}) {
     const up = h(
       "button",
       { class: "row", type: "button", disabled: !data.parent },
-      h("span", { class: "row-chev", text: "↑" }),
+      h("span", { class: "row-icon", html: ICONS.up }),
       h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Parent folder" }))
     );
     if (data.parent) up.addEventListener("click", () => void load(data.parent));
@@ -3410,7 +3496,7 @@ function openFolderSheet({ mode = "new" } = {}) {
         { class: "row", type: "button" },
         h("span", { class: "row-icon", html: ICONS.folder }),
         h("span", { class: "row-main" }, h("span", { class: "row-title", text: dir.name })),
-        h("span", { class: "row-chev", text: "›" })
+        h("span", { class: "row-chev", html: ICONS.chevron })
       );
       row.addEventListener("click", () => void load(dir.path));
       list.append(row);
@@ -3588,7 +3674,7 @@ function openDialog(dialog) {
           h("span", { class: "row-title", text: label }),
           description ? h("span", { class: "row-sub", text: description }) : null
         ),
-        h("span", { class: "row-chev", text: "›", "aria-hidden": "true" })
+        h("span", { class: "row-chev", html: ICONS.chevron, "aria-hidden": "true" })
       );
       row.addEventListener("click", () => respondDialog(dialog, { value: option }));
       body.append(row);
@@ -3816,6 +3902,7 @@ function showLogin() {
   });
   openSheet({
     dialog: true,
+    logo: true,
     title: "Sign in to pi",
     subtitle: "Paste the token stored in ~/.pi-mobile/token on your computer.",
     body: [field, errorEl],

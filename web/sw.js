@@ -1,11 +1,12 @@
 // pi mobile service worker — cache-first static shell, network-only API.
-const CACHE = "pi-mobile-v9";
+const CACHE = "pi-mobile-v10";
 const SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./markdown.js",
+  "./highlight.js",
   "./uploads.js",
   "./manifest.webmanifest",
   "./icons/icon.svg",
@@ -14,6 +15,7 @@ const SHELL = [
   "./icons/icon-512.png",
   "./icons/icon-192-maskable.png",
   "./icons/icon-512-maskable.png",
+  "./icons/icon-512-monochrome.png",
 ];
 
 self.addEventListener("install", (event) => {

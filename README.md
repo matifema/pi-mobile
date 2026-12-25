@@ -1,12 +1,14 @@
+<img src="web/icons/icon.svg" width="72" alt="">
+
 # pi-mobile
 
 Use [pi](https://pi.dev), the coding agent, from your phone. It runs on your computer; you chat with it over Tailscale.
 
 <p>
+  <img src="shots/readme-start.png" width="24%" alt="The start screen: pi's logo, the question What should pi work on?, and buttons for folder, past chats and commands">
   <img src="shots/readme-chat.png" width="24%" alt="A chat on the phone: your message with two photos, pi's answer, a tool run and a working subagent">
   <img src="shots/readme-files.png" width="24%" alt="An uploaded CSV file, and pi's answers with download buttons for a PDF and an image">
-  <img src="shots/readme-models.png" width="24%" alt="The model picker, with the current model selected">
-  <img src="shots/readme-light.png" width="24%" alt="The same chat in the light theme">
+  <img src="shots/readme-light.png" width="24%" alt="Coloured code in the light theme">
 </p>
 
 - Live chat, with photos, slash commands and skills
@@ -66,8 +68,10 @@ bun server/index.ts   # then open http://127.0.0.1:8787/?mock=1 for a demo witho
 PI_BIN=$(which bun) PI_BIN_ARGS=test/fake-pi.ts bun test test/e2e.ts
 ```
 
-The API is described in [SPEC.md](SPEC.md).
+The API and the design rules are in [SPEC.md](SPEC.md).
 
 ## Contributors
 
 [matifema](https://github.com/matifema) and Claude, Anthropic's AI model.
+
+pi and its logo belong to the [pi project](https://github.com/earendil-works/pi). This is a separate community app, not an official one.

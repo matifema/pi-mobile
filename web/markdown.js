@@ -2,6 +2,8 @@
 // No raw HTML is ever emitted: every character of input is escaped before
 // inline formatting is applied, and all generated tags come from this file.
 
+import { highlight } from "./highlight.js";
+
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
 export function escapeHtml(value) {
@@ -142,7 +144,7 @@ function renderCode(lang, code) {
     `<span class="lang">${label}</span>` +
     '<button type="button" class="code-copy" aria-label="Copy code">copy</button>' +
     "</div>" +
-    `<pre class="code"><code>${escapeHtml(code)}</code></pre>` +
+    `<pre class="code"><code>${highlight(lang, code, escapeHtml)}</code></pre>` +
     "</div>"
   );
 }

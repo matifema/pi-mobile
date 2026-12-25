@@ -7,7 +7,8 @@ import { PiSupervisor } from "../server/session";
 import { defaultSessionDir } from "../server/sessions";
 import piMobileExtension from "../server/pi-extension";
 import { MAX_UPLOAD_BYTES, safeUploadName } from "../server/uploads";
-import { renderMarkdown } from "../web/markdown.js";
+import { highlight } from "../web/highlight.js";
+import { escapeHtml, renderMarkdown } from "../web/markdown.js";
 import { joinUploads, splitUploads } from "../web/uploads.js";
 
 const REPO = resolve(import.meta.dir, "..");
@@ -611,6 +612,37 @@ describe("acceptance #1", () => {
     expect(renderMarkdown("[r](_out_.pdf)")).not.toContain("<em>");
     expect(renderMarkdown("[r](<javascript:alert(1)>)")).not.toContain("<a ");
     expect(renderMarkdown("[site](https://example.com/a%20b)")).toContain('href="https://example.com/a%20b"');
+  });
+
+  test("code colouring never changes or unescapes the code", () => {
+    const samples: Record<string, string> = {
+      ts: 'const a = `x ${b}\n<i>`; // "note" <b>\nif (a < 10) run("</code>", 0xff);',
+      python: 'def f(x):\n    """doc <b>"""\n    return x # it\'s',
+      bash: 'for f in *.ts; do echo "$f" ${HOME}/a#b; done # end',
+      json: '{"a": "b", "n": -1.5e3, "t": true}',
+      sql: "SELECT * FROM t WHERE a = 'x' -- c",
+      diff: "--- a\n+++ b\n@@ -1 +1 @@\n-old <b>\n+new",
+      constructor: "const <b> = 1",
+      ts_unclosed: 'const a = "never closed',
+    };
+    const unescape = (html: string) =>
+      html.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+    for (const [name, code] of Object.entries(samples)) {
+      const html = highlight(name.replace(/_.*/, ""), code, escapeHtml);
+      expect(html.replace(/<span class="t-(?:c|s|n|v|k|f|add|del)">|<\/span>/g, "")).toBe(escapeHtml(code));
+      expect(unescape(html.replace(/<[^>]*>/g, ""))).toBe(code);
+    }
+    expect(highlight("ts", 'const n = run("a")', escapeHtml)).toBe(
+      '<span class="t-k">const</span> n = <span class="t-f">run</span>(<span class="t-s">&quot;a&quot;</span>)',
+    );
+    expect(highlight("json", '{"a": "b"}', escapeHtml)).toContain('<span class="t-k">&quot;a&quot;</span>: <span class="t-s">');
+    expect(highlight("text", "const a = 1", escapeHtml)).toBe("const a = 1");
+
+    const started = performance.now();
+    for (const nasty of ['"'.repeat(20_000), "/*".repeat(15_000), "a.".repeat(20_000), "`$".repeat(20_000), "\\".repeat(39_000)]) {
+      for (const lang of ["ts", "python", "bash", "sql"]) highlight(lang, nasty, escapeHtml);
+    }
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   test("a malformed session cookie is 401, not 500", async () => {

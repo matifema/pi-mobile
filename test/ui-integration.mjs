@@ -266,6 +266,52 @@ for (const [name, viewport] of [
     await mockPage.click(".sheet-close");
     await mockPage.waitForTimeout(300);
 
+    // Feel: the logo shows work, the arrow returns to the newest message, sheets drag and go back.
+    check(await mockPage.isVisible("#waiting .mark"), "the logo shows that pi is working");
+    const jump = () => mockPage.$eval("#jumpBtn", (el) => el.classList.contains("show"));
+    await mockPage.$eval("#transcript", (el) => (el.scrollTop = 0));
+    await mockPage.waitForTimeout(250);
+    check(await jump(), "scrolling up offers a way back to the newest message");
+    await mockPage.click("#jumpBtn");
+    await mockPage.waitForTimeout(900);
+    check(
+      !(await jump()) && (await mockPage.$eval("#transcript", (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 4)),
+      "the arrow scrolls to the newest message and goes away"
+    );
+
+    const touch = await ctx.newCDPSession(mockPage);
+    const drag = async (distance, steps, pause) => {
+      const box = await mockPage.locator(".sheet-title").boundingBox();
+      const point = (y) => [{ x: box.x + 20, y }];
+      const top = box.y + 6;
+      await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: point(top) });
+      for (let step = 1; step <= steps; step++) {
+        await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: point(top + (distance * step) / steps) });
+        await mockPage.waitForTimeout(pause);
+      }
+      await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await mockPage.waitForTimeout(450);
+    };
+    const sheetOpen = () => mockPage.$eval("#sheetRoot", (el) => el.classList.contains("open") && el.childElementCount > 0);
+    await mockPage.click("#ctxBtn");
+    await mockPage.waitForTimeout(450);
+    await drag(40, 8, 40);
+    check(
+      (await sheetOpen()) && (await mockPage.$eval(".sheet", (el) => new DOMMatrix(getComputedStyle(el).transform).m42)) === 0,
+      "a short pull lets the sheet settle back"
+    );
+    await drag(320, 12, 16);
+    check(!(await sheetOpen()), "pulling the sheet down closes it");
+
+    // Escape reaches the browser's close request, the same path as Android's back gesture. The app's
+    // own Escape handler is held back so only that path can close the sheet.
+    await mockPage.click("#ctxBtn");
+    await mockPage.waitForTimeout(450);
+    await mockPage.evaluate(() => window.addEventListener("keydown", (event) => event.stopImmediatePropagation(), { capture: true }));
+    await mockPage.keyboard.press("Escape");
+    await mockPage.waitForTimeout(450);
+    check(!(await sheetOpen()), "the back gesture closes the open sheet");
+
     const multiPage = await ctx.newPage();
     watch(multiPage);
     await multiPage.goto(`${BASE}/?mock=1&dialog=multi`, { waitUntil: "load" });

@@ -1,11 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="pi mobile">
-  <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2f5bff"/>
-      <stop offset="1" stop-color="#2f5bff"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="115" fill="url(#tile)"/>
-  <path d="M177 156 269 256 177 356" fill="none" stroke="#ffffff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M300 356h92" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
+  <rect width="512" height="512" rx="115" fill="#111111"/>
+  <g transform="translate(118 118) scale(.492857)">
+    <path fill="#f08f88" d="M420 280H280V140H0V0H420Z"/>
+    <path fill="#4d9abf" d="M140 560H0V140H140V280H280V420H140Z"/>
+    <path fill="#f1be58" d="M560 560H420V280H560Z"/>
+  </g>
 </svg>
