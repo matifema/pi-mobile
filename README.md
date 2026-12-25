@@ -5,7 +5,7 @@
 Use [pi](https://pi.dev), the coding agent, from your phone. It runs on your computer; you chat with it over Tailscale.
 
 <p>
-  <img src="shots/readme-start.png" width="24%" alt="The start screen: pi's logo, the question What should pi work on?, and buttons for folder, past chats and commands">
+  <img src="shots/readme-chats.png" width="24%" alt="The chat list, newest first and grouped by day, with the last message under each title">
   <img src="shots/readme-chat.png" width="24%" alt="A chat on the phone: your message with two photos, pi's answer, a tool run and a working subagent">
   <img src="shots/readme-files.png" width="24%" alt="An uploaded CSV file, and pi's answers with download buttons for a PDF and an image">
   <img src="shots/readme-light.png" width="24%" alt="Coloured code in the light theme">
@@ -13,7 +13,8 @@ Use [pi](https://pi.dev), the coding agent, from your phone. It runs on your com
 
 - Live chat, with photos, slash commands and skills
 - Upload any file, and download what pi makes
-- Switch model, thinking level, folder and chat
+- All your chats in one searchable list
+- Switch model and folder, slide how long pi thinks, and see what fills its context
 - Watch subagents work, and answer pi's questions
 - No dependencies and no build step
 
@@ -48,7 +49,7 @@ Set these with `systemctl --user edit pi-mobile`, then restart it.
 | `PI_MOBILE_CWD` | `$HOME` | Folder pi starts in |
 | `PI_MOBILE_APPROVE` | off | `1` trusts each project's own pi extensions, which can run code |
 
-Phone chats and uploads are kept in `~/.pi-mobile`, apart from your terminal chats. Uploads are never deleted automatically.
+Phone chats and uploads are kept in `~/.pi-mobile`, apart from your terminal chats. Uploads stay until you delete them in the app's settings, and deleted chats move to `deleted-chats` there.
 
 ## If something is wrong
 

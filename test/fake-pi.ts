@@ -14,6 +14,7 @@ function argValue(flag: string): string | undefined {
 
 const sessionDir = argValue("--session-dir") ?? join(process.cwd(), ".fake-pi-sessions");
 const initialName = argValue("--name") ?? "fake session";
+let autoCompactionEnabled = true;
 mkdirSync(sessionDir, { recursive: true });
 writeFileSync(join(sessionDir, "argv.json"), JSON.stringify(argv));
 
@@ -442,7 +443,7 @@ function handleLine(text: string): void {
           sessionFile,
           sessionId,
           sessionName,
-          autoCompactionEnabled: true,
+          autoCompactionEnabled,
           messageCount: messages.length,
           pendingMessageCount: 0,
         },
@@ -545,6 +546,10 @@ function handleLine(text: string): void {
       respond("new_session", { cancelled: false }, id);
       return;
     }
+    case "set_auto_compaction":
+      autoCompactionEnabled = command.enabled === true;
+      respond("set_auto_compaction", undefined, id);
+      return;
     case "set_session_name":
       sessionName = String(command.name ?? sessionName);
       emit({ type: "session_info_changed", name: sessionName });

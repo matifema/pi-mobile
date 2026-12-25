@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { EventHub, LogRing, PiConnection, RpcError } from "./rpc";
-import { defaultSessionDir } from "./sessions";
+import { defaultSessionDir, realSessionName } from "./sessions";
 
 export interface SupervisorConfig {
   bin: string;
@@ -127,11 +127,10 @@ export class PiSupervisor {
       "rpc",
       "--session-dir",
       this.config.sessionDir,
-      "--name",
-      this.config.name,
       "--extension",
       PI_EXTENSION,
     ];
+    if (this.config.name) builtIn.push("--name", this.config.name);
     if (this.config.approve) builtIn.push("--approve");
     const extra = this.config.extraArgs;
     // Bun/Node put the entry script before script flags; tests pass `bun <script>` here.
@@ -313,6 +312,7 @@ export class PiSupervisor {
 
     const state = { ...emptyState(), ...(this.cached.state ?? {}) };
     state.isStreaming = Boolean(state.isStreaming) || this.streaming;
+    state.sessionName = realSessionName(state.sessionName) || null;
     return {
       state,
       stats: { ...emptyStats(), ...(this.cached.stats ?? {}) },
@@ -438,7 +438,7 @@ export function resolveSupervisorConfig(env: NodeJS.ProcessEnv = process.env): S
     sessionDir,
     sessionDirOverride: Boolean(override),
     sessionsRoot: override ? dirname(override) : join(home, ".pi-mobile", "sessions"),
-    name: env.PI_MOBILE_NAME || "mobile",
+    name: env.PI_MOBILE_NAME?.trim() || "",
     approve: env.PI_MOBILE_APPROVE === "1",
   };
 }

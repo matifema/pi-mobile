@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>pi mobile</title>
 <meta name="description" content="Your pi coding sessions, on your phone">
 <meta name="color-scheme" content="dark light">
@@ -14,8 +14,10 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
+<script src="./prefs.js"></script>
 <link rel="stylesheet" href="./styles.css">
 <link rel="modulepreload" href="./app.js">
+<link rel="modulepreload" href="./context.js">
 <link rel="modulepreload" href="./markdown.js">
 <link rel="modulepreload" href="./highlight.js">
 <link rel="modulepreload" href="./uploads.js">
@@ -24,13 +26,11 @@
 <div id="app">
   <header class="topbar">
     <div class="bar-inner">
-      <button id="sessionBtn" class="session" type="button" aria-label="Switch session" aria-haspopup="dialog">
+      <button id="sessionBtn" class="session" type="button" aria-haspopup="dialog">
+        <svg class="back" viewBox="0 0 24 24" role="img" aria-label="All chats"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg>
         <svg class="mark" id="mark" viewBox="0 0 560 560" aria-hidden="true"><path class="m-coral" d="M420 280H280V140H0V0H420Z"/><path class="m-blue" d="M140 560H0V140H140V280H280V420H140Z"/><path class="m-yellow" d="M560 560H420V280H560Z"/></svg>
         <span class="session-text">
-          <span class="session-name-row">
-            <span class="session-name" id="sessionName">pi mobile</span>
-            <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
-          </span>
+          <span class="session-name" id="sessionName">pi mobile</span>
           <span class="session-sub" id="sessionSub">Connecting…</span>
         </span>
       </button>
@@ -42,7 +42,7 @@
           <circle class="ring-fill" id="ringFill" cx="12" cy="12" r="9"></circle>
         </svg>
       </button>
-      <button id="newBtn" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="New chat">
+      <button id="newBtn" class="icon-btn" type="button" aria-label="New chat">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       </button>
     </div>
@@ -105,12 +105,13 @@
       <div class="dock-meta">
         <span class="status-ext" id="extStatus" hidden></span>
         <span class="bar-spacer"></span>
-        <span><kbd>Enter</kbd> to send</span><span><kbd>Shift Enter</kbd> for a new line</span><span><kbd>/</kbd> for commands</span>
+        <span><kbd id="sendHint">Enter</kbd> to send</span><span><kbd id="lineHint">Shift Enter</kbd> for a new line</span><span><kbd>/</kbd> for commands</span>
       </div>
     </div>
   </div>
 
   <div class="palette" id="palette" role="listbox" aria-label="Commands" hidden></div>
+  <div class="page-root" id="pageRoot"></div>
   <div class="sheet-root" id="sheetRoot"></div>
   <div class="toasts" id="toasts" aria-live="polite"></div>
 </div>

@@ -1,10 +1,12 @@
 // pi mobile — client for a pi RPC session over a tailnet.
 // Plain ES module, no build step, no dependencies.
 
+import { contextBreakdown } from "./context.js";
 import { renderMarkdown } from "./markdown.js";
 import { joinUploads, splitUploads } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
+const prefs = window.piPrefs;
 const app = $("app");
 const thread = $("thread");
 const transcript = $("transcript");
@@ -55,6 +57,8 @@ const S = {
   fleetRefreshAt: 0,
   extStatus: new Map(),
   sheet: null,
+  pages: [],
+  chats: null,
   sheetGen: 0,
   palette: { open: false, items: [], active: 0, query: "" },
   liveRoot: null,
@@ -84,6 +88,10 @@ const ICONS = {
   image: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5L14 17l2.5-2.5L20 18"/></svg>',
   switch: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 19V5.5M6.2 11.3 12 5.5l5.8 5.8"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7M10.3 11v5M13.7 11v5"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><path d="M10.4 5.3L10.7 2.8L13.3 2.8L13.6 5.3L15.6 6.1L17.6 4.6L19.4 6.4L17.9 8.4L18.7 10.4L21.2 10.7L21.2 13.3L18.7 13.6L17.9 15.6L19.4 17.6L17.6 19.4L15.6 17.9L13.6 18.7L13.3 21.2L10.7 21.2L10.4 18.7L8.4 17.9L6.4 19.4L4.6 17.6L6.1 15.6L5.3 13.6L2.8 13.3L2.8 10.7L5.3 10.4L6.1 8.4L4.6 6.4L6.4 4.6L8.4 6.1z"/><circle cx="12" cy="12" r="2.9"/></svg>',
   chevron: '<svg viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V7A2.5 2.5 0 0 0 13 4.5H7A2.5 2.5 0 0 0 4.5 7v6A2.5 2.5 0 0 0 7 15.5h1.5"/></svg>',
   chat: '<svg viewBox="0 0 24 24"><path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-7l-4.5 3.2V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/></svg>',
@@ -232,6 +240,7 @@ function relativeTime(timestamp) {
 
 // --------------------------------------------------------------------- HTTP
 async function api(method, path, body) {
+  if (S.mock) return mockApi(method, path, body);
   const init = { method, credentials: "same-origin", headers: {} };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
@@ -388,12 +397,16 @@ let bound = false;
 function bindUI() {
   if (bound) return;
   bound = true;
-  $("sessionBtn").addEventListener("click", openSessionsSheet);
+  $("sessionBtn").addEventListener("click", openChatsPage);
+  $("pageRoot").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closePages();
+  });
+  applyEnterKey();
   $("modelBtn").addEventListener("click", openModelSheet);
   $("ctxBtn").addEventListener("click", openContextSheet);
-  $("newBtn").addEventListener("click", () => openFolderSheet({ mode: "new" }));
-  $("emptyFolder").addEventListener("click", () => openFolderSheet({ mode: "folder" }));
-  $("emptyChats").addEventListener("click", openSessionsSheet);
+  $("newBtn").addEventListener("click", newChat);
+  $("emptyFolder").addEventListener("click", openFolderSheet);
+  $("emptyChats").addEventListener("click", openChatsPage);
   $("emptyCommands").addEventListener("click", () => {
     if (!input.value) input.value = "/";
     input.focus({ preventScroll: true });
@@ -499,11 +512,19 @@ function renderAll() {
   updateSendState();
 }
 
+/** The chat's own name, or what was asked first: the same title the chat list shows. */
 function sessionTitle() {
-  const name = S.state.sessionName;
-  if (name) return name;
-  if (S.state.sessionFile) return basename(S.state.sessionFile).replace(/\.jsonl$/, "");
-  return "pi mobile";
+  if (S.state.sessionName) return S.state.sessionName;
+  for (const message of S.messages) {
+    if (message.role !== "user" || isSyntheticUserMessage(message)) continue;
+    const { text, paths } = splitUploads(messageText(message));
+    const title = `${text.replace(/<skill name="([^"]*)"[\s\S]*?<\/skill>/g, "/$1 ")} ${paths.map(basename).join(", ")}`
+      .replace(/(\*\*|__|`)/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (title) return title.slice(0, 80);
+  }
+  return "New chat";
 }
 
 function workspaceShort() {
@@ -552,7 +573,7 @@ function renderHeader() {
   const title = sessionTitle();
   $("sessionName").textContent = title;
   $("emptyPath").textContent = S.workspace ? workspaceShort() : "your home folder";
-  document.title = title && title !== "pi mobile" ? `${title} · pi mobile` : "pi mobile";
+  document.title = `${title} · pi mobile`;
 
   const chip = $("modelBtn");
   chip.textContent = modelLabel();
@@ -567,6 +588,7 @@ function renderHeader() {
   $("ctxPct").textContent = pct === null ? "" : `${Math.round(pct)}%`;
   ring.dataset.level = pct !== null && pct >= 90 ? "high" : "normal";
   ring.setAttribute("aria-label", pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`);
+  S.pages.at(-1)?.update?.();
 }
 
 function renderStatus() {
@@ -579,13 +601,14 @@ function renderStatus() {
 
   const level = S.state.thinkingLevel;
   const thinkingBtn = $("thinkingBtn");
-  thinkingBtn.textContent = !level ? "Thinking" : level === "off" ? "No thinking" : `Think ${level}`;
+  thinkingBtn.textContent = !level ? "Thinking" : level === "off" ? "No thinking" : `Think ${thinkingName(level).toLowerCase()}`;
   thinkingBtn.setAttribute("aria-label", `Thinking level: ${level || "unknown"}`);
 
   const ext = $("extStatus");
   const entries = [...S.extStatus.values()].filter(Boolean);
   ext.textContent = entries.join("   ");
   ext.hidden = entries.length === 0;
+  S.pages.at(-1)?.update?.();
 }
 
 function renderTranscript() {
@@ -885,7 +908,7 @@ function renderCustomMessage(message) {
 function renderCompactionSummary(message) {
   const details = h("details", { class: "notice-details" });
   details.append(
-    h("summary", { text: `Context compacted from ${formatTokens(message.tokensBefore)} tokens` }),
+    h("summary", { text: `Older messages were shortened, from ${formatTokens(message.tokensBefore)} tokens` }),
     h("div", { class: "prose", html: renderMarkdown(message.summary || "") })
   );
   return h("div", { class: "notice" }, details);
@@ -1624,11 +1647,11 @@ function onRecord(record, seq) {
       window.setTimeout(() => refreshBootstrap({ quiet: true }), 350);
       break;
     case "compaction_start":
-      showToast(`compacting context${record.reason ? ` · ${record.reason}` : ""}`, "info");
+      showToast("shortening the chat…", "info");
       break;
     case "compaction_end":
-      if (record.errorMessage) showToast(`compaction failed: ${record.errorMessage}`, "error");
-      else showToast(record.aborted ? "compaction aborted" : "context compacted", record.aborted ? "warning" : "success");
+      if (record.errorMessage) showToast(`the chat could not be shortened: ${record.errorMessage}`, "error");
+      else showToast(record.aborted ? "shortening was stopped" : "older messages are now a summary", record.aborted ? "warning" : "success");
       refreshBootstrap({ quiet: true });
       break;
     case "auto_retry_start":
@@ -1857,6 +1880,7 @@ function appendOptimisticUser(text, images) {
   if (text) content.push({ type: "text", text });
   for (const image of images) content.push({ type: "image", data: image.data, mimeType: image.mimeType });
   S.messages.push({ role: "user", content, timestamp: Date.now(), _optimistic: true });
+  renderHeader();
   renderTranscript();
 }
 
@@ -1869,6 +1893,7 @@ function simulateSend(text, images, behavior) {
   if (text) content.push({ type: "text", text });
   for (const image of images) content.push({ type: "image", ...image });
   S.messages.push({ role: "user", content, timestamp: Date.now(), _optimistic: true });
+  renderHeader();
   clearDraft();
   renderTranscript();
   scrollToBottom(true);
@@ -1973,7 +1998,8 @@ function onComposerKey(event) {
     }
   }
 
-  if (event.key === "Enter" && !event.shiftKey) {
+  const sends = prefs.get("enterSends") ? !event.shiftKey : event.ctrlKey || event.metaKey;
+  if (event.key === "Enter" && sends) {
     event.preventDefault();
     composer.requestSubmit();
   }
@@ -2140,14 +2166,18 @@ function insertCommand(name) {
 }
 
 // ---------------------------------------------------------------- composing
+/**
+ * Chrome shrinks the page above the keyboard by itself (`interactive-widget` in index.html).
+ * Where the keyboard is laid over the page instead, as on iPhones, follow the visible part.
+ */
 function syncViewport() {
   const viewport = window.visualViewport;
   const root = document.documentElement;
   if (!viewport) return;
-  const focused = document.activeElement === input || Boolean(sheetRoot.querySelector("input:focus, textarea:focus"));
-  const shrunk = viewport.height < window.innerHeight - 120;
-  if (focused || shrunk) {
-    root.style.setProperty("--app-h", `${Math.round(viewport.height)}px`);
+  const covered = viewport.scale < 1.05 && window.innerHeight - viewport.height > 120;
+  root.classList.toggle("keyboard-over", covered);
+  if (covered) {
+    root.style.setProperty("--app-h", `${Math.floor(viewport.height)}px`);
     root.style.setProperty("--app-top", `${Math.round(viewport.offsetTop)}px`);
   } else {
     root.style.removeProperty("--app-h");
@@ -3008,6 +3038,7 @@ function closeSheet() {
   const current = S.sheet;
   S.sheet = null;
   current?.watcher?.destroy();
+  current?.onClose?.();
   S.sheetGen += 1;
   const generation = S.sheetGen;
   if (!root.childElementCount) return;
@@ -3075,7 +3106,9 @@ function openSheet({ title, subtitle, kicker, body, actions, logo = false, dialo
   }
 
   const scrim = h("div", { class: "scrim" });
-  if (!dialog) scrim.addEventListener("click", closeSheet);
+  // Lifting the finger that held a chat must not close the menu it just opened.
+  const openedAt = performance.now();
+  if (!dialog) scrim.addEventListener("click", () => performance.now() - openedAt > 350 && closeSheet());
 
   root.append(scrim, sheet);
   const previous = document.activeElement;
@@ -3243,91 +3276,192 @@ function openModelSheet() {
   openSheet({ title: "Model", subtitle: "Used from your next message on.", body: parts });
 }
 
-function openThinkingSheet() {
-  const levels = S.thinkingLevels.length ? S.thinkingLevels : ["off", "low", "medium", "high"];
-  const current = S.state.thinkingLevel;
-  const body = h("div");
-  for (const level of levels) {
-    const row = h(
-      "button",
-      { class: "row", type: "button", "aria-selected": String(level === current) },
-      h("span", { class: "row-main" }, h("span", { class: "row-title", text: level })),
-      h("span", { class: "row-check", html: ICONS.check })
-    );
-    row.addEventListener("click", async () => {
-      try {
-        const response = await api("POST", "/api/thinking", { level });
-        S.state.thinkingLevel = response?.level || level;
-        renderStatus();
-        closeSheet();
-      } catch (error) {
-        showToast(error.message || "could not set thinking level", "error");
-      }
-    });
-    body.append(row);
-  }
-  openSheet({ title: "Thinking", subtitle: "How long pi may reason before answering.", body });
+const THINKING = {
+  off: ["Off", "Answers right away."],
+  minimal: ["Minimal", "A quick check before answering."],
+  low: ["Low", "A little thought for small edits."],
+  medium: ["Medium", "A good balance for everyday work."],
+  high: ["High", "Takes longer on harder problems."],
+  xhigh: ["Extra high", "For stubborn bugs. Much slower."],
+  max: ["Max", "Slowest, and uses the most tokens."],
+};
+
+function thinkingName(level) {
+  return THINKING[level]?.[0] || level.charAt(0).toUpperCase() + level.slice(1);
 }
 
+function openThinkingSheet() {
+  const levels = S.thinkingLevels.length ? S.thinkingLevels : ["off", "low", "medium", "high"];
+  const last = Math.max(1, levels.length - 1);
+  let saved = Math.max(0, levels.indexOf(S.state.thinkingLevel));
+  let shown = -1;
+  let dragging = false;
+  let frame = 0;
+
+  const dots = levels.map((_, index) => h("i", { style: `--at:${index / last}` }));
+  const slider = h("input", { type: "range", min: 0, max: last, step: "any", "aria-label": "Thinking level", "data-autofocus": "1" });
+  const track = h("div", { class: "think-track" }, h("div", { class: "think-line", "aria-hidden": "true" }, h("span")), dots, slider);
+  // The heading says what the thumb is on, so there is nothing else to read.
+  const { sheet } = openSheet({
+    title: " ",
+    subtitle: " ",
+    body: h("div", { class: "think" }, track, h("div", { class: "think-ends", "aria-hidden": "true" }, h("span", { text: "Faster" }), h("span", { text: "Deeper" }))),
+  });
+  const heading = sheet.querySelector(".sheet-headings");
+  heading.setAttribute("aria-live", "polite");
+  slider.disabled = levels.length < 2;
+
+  const place = (position) => {
+    slider.value = position;
+    track.style.setProperty("--fill", position / last);
+  };
+  const show = (index) => {
+    if (index === shown) return;
+    const from = shown;
+    shown = index;
+    const level = levels[index];
+    slider.setAttribute("aria-valuetext", thinkingName(level));
+    heading.querySelector(".sheet-title").textContent = level === "off" ? "No thinking" : `${thinkingName(level)} thinking`;
+    heading.querySelector(".sheet-sub").textContent = THINKING[level]?.[1] || "";
+    if (from < 0) return;
+    buzz();
+    // The words arrive from the side the thumb is heading to.
+    if (!reducedMotion.matches) {
+      heading.animate([{ opacity: 0, transform: `translateX(${index > from ? 14 : -14}px)` }, { opacity: 1, transform: "none" }], { duration: 220, easing: "cubic-bezier(.2, .8, .2, 1)" });
+    }
+  };
+  // The thumb follows the finger freely, then settles on the nearest level.
+  const settle = (index) => {
+    cancelAnimationFrame(frame);
+    const from = Number(slider.value);
+    const start = performance.now();
+    const step = (now) => {
+      const t = reducedMotion.matches ? 1 : Math.min(1, (now - start) / 160);
+      place(from + (index - from) * (1 - (1 - t) ** 3));
+      if (t < 1) frame = requestAnimationFrame(step);
+    };
+    step(start);
+  };
+  const save = async (index) => {
+    show(index);
+    settle(index);
+    if (index === saved) return;
+    const before = saved;
+    saved = index;
+    try {
+      const response = await api("POST", "/api/thinking", { level: levels[index] });
+      S.state.thinkingLevel = response?.level || levels[index];
+      renderStatus();
+    } catch (error) {
+      saved = before;
+      show(before);
+      settle(before);
+      showToast(error.message || "could not change the thinking level", "error");
+    }
+  };
+
+  slider.addEventListener("pointerdown", () => {
+    dragging = true;
+    cancelAnimationFrame(frame);
+  });
+  slider.addEventListener("input", () => {
+    track.style.setProperty("--fill", slider.value / last);
+    if (dragging) show(Math.round(slider.value));
+  });
+  slider.addEventListener("change", () => {
+    const value = Number(slider.value);
+    // A screen reader nudges by a small amount; that still means one level up or down.
+    const index = dragging ? Math.round(value) : saved + Math.sign(value - saved);
+    dragging = false;
+    void save(clamp(index, 0, last));
+  });
+  slider.addEventListener("keydown", (event) => {
+    const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, Home: -last, End: last }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    void save(clamp(shown + step, 0, last));
+  });
+
+  place(saved);
+  show(saved);
+}
+
+const CONTEXT_PARTS = [
+  ["setup", "pi’s instructions and tools"],
+  ["you", "Your messages"],
+  ["thinking", "pi’s thinking"],
+  ["replies", "pi’s answers"],
+  ["tools", "Tool calls and results"],
+  ["free", "Free"],
+];
+
 function openContextSheet() {
-  const usage = S.stats.contextUsage || {};
-  const pct = contextPercent();
-  const tokens = S.stats.tokens || {};
-  const body = h("div");
-  body.append(
-    h("div", { class: "meter" }, h("span", { style: `width:${pct === null ? 0 : pct}%` })),
-    h(
-      "div",
-      { class: "sheet-note" },
-      pct === null
-        ? "Usage not reported yet."
-        : `${formatTokens(usage.tokens)} of ${formatTokens(usage.contextWindow)} tokens used (${Math.round(pct)}%)`
-    ),
-    h(
-      "dl",
-      { class: "stat-grid" },
-      stat("input", formatTokens(tokens.input)),
-      stat("output", formatTokens(tokens.output)),
-      stat("cache read", formatTokens(tokens.cacheRead)),
-      stat("cost", formatCost(S.stats.cost))
-    )
-  );
-  body.append(h("div", { class: "sheet-section", text: "session" }));
-  body.append(h("div", { class: "sheet-note", text: S.state.sessionFile || workspaceShort() }));
+  const { used, window: size, free, parts } = contextBreakdown(S.demo?.context(S.state.sessionFile) || S.messages, S.stats.contextUsage);
+  const total = Math.max(size, used, 1);
+  const share = (tokens) => {
+    const percent = (tokens / total) * 100;
+    return percent > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
+  };
+  const bar = h("div", { class: "ctx-bar", "aria-hidden": "true" });
+  const legend = h("div", { class: "ctx-legend" });
+  const chart = h("div", { class: "ctx" }, bar, legend);
+  const pick = (id) => {
+    const next = chart.dataset.pick === id ? "" : id;
+    chart.dataset.pick = next;
+    for (const node of chart.querySelectorAll("[data-part]")) node.classList.toggle("dim", Boolean(next) && node.dataset.part !== next);
+    for (const row of legend.children) row.setAttribute("aria-pressed", String(row.dataset.part === next));
+  };
+  for (const [id, label] of CONTEXT_PARTS) {
+    const tokens = id === "free" ? free : parts[id];
+    if (id === "free" && !size) continue;
+    if (tokens > 0) {
+      bar.append(h("span", { dataset: { part: id }, style: `flex-grow:${tokens / total}`, title: `${label}: ${formatTokens(tokens)}`, onclick: () => pick(id) }));
+    }
+    legend.append(
+      h(
+        "button",
+        { type: "button", dataset: { part: id }, "aria-pressed": "false", onclick: () => pick(id) },
+        h("i", { "aria-hidden": "true" }),
+        h("span", { class: "ctx-label", text: label }),
+        h("span", { class: "ctx-tokens", text: formatTokens(tokens) }),
+        h("span", { class: "ctx-share", text: size ? share(tokens) : "" })
+      )
+    );
+  }
+
   openSheet({
     title: "Context",
-    subtitle: modelLabel(),
-    body,
+    subtitle: size ? `${formatTokens(used)} of ${formatTokens(size)} tokens used. A full context means pi has to forget older messages.` : "How much of the conversation pi still has in mind.",
+    body: [
+      chart,
+      h("p", { class: "sheet-note", text: `The total comes from pi, the split is an estimate. This chat has cost ${formatCost(S.stats.cost)} so far.` }),
+    ],
     actions: [
       { label: "Close", class: "btn", onClick: closeSheet },
-      { label: "Compact", class: "btn btn-primary", onClick: openCompactSheet },
+      { label: "Shorten chat", class: "btn btn-primary", onClick: openCompactSheet },
     ],
   });
 }
 
-function stat(label, value) {
-  return h("div", { class: "stat" }, h("dt", { text: label }), h("dd", { text: value }));
-}
-
 function openCompactSheet() {
-  const field = h("textarea", { class: "field", placeholder: "Optional instructions for the summary…", rows: 4 });
+  const field = h("textarea", { class: "field", placeholder: "For example: keep the list of open bugs", rows: 4 });
   openSheet({
-    title: "Compact context",
-    subtitle: "Summarize older turns to free up the context window.",
-    body: [h("label", { class: "field-label", text: "instructions" }), field],
+    title: "Shorten this chat",
+    subtitle: "pi replaces the older messages with a summary, so it has room to keep going.",
+    body: [h("label", { class: "field-label", text: "What to keep in mind (optional)" }), field],
     actions: [
       { label: "Cancel", class: "btn", onClick: closeSheet },
       {
-        label: "Compact",
+        label: "Shorten",
         class: "btn btn-primary",
         onClick: async () => {
           const instructions = field.value.trim();
           try {
             await api("POST", "/api/compact", instructions ? { instructions } : {});
             closeSheet();
-            showToast("compacting context…", "info");
+            showToast("shortening the chat…", "info");
           } catch (error) {
-            showToast(error.message || "compaction failed", "error");
+            showToast(error.message || "the chat could not be shortened", "error");
           }
         },
       },
@@ -3345,95 +3479,543 @@ function resetConversation() {
   renderAll();
 }
 
-function openSessionsSheet() {
-  const state = openSheet({
-    title: "Chats",
-    body: sheetLoading("loading sessions…"),
-    actions: [
-      { label: "Close", class: "btn", onClick: closeSheet },
-      { label: "New chat", class: "btn btn-primary", onClick: () => openFolderSheet({ mode: "new" }) },
-    ],
-  });
-  api("GET", "/api/sessions")
-    .then((response) => {
-      if (S.sheet !== state) return;
-      state.body.textContent = "";
-
-      const folderRow = h(
-        "button",
-        { class: "row", type: "button" },
-        h("span", { class: "row-icon", html: ICONS.folder }),
-        h(
-          "span",
-          { class: "row-main" },
-          h("span", { class: "row-title", text: "Working folder" }),
-          h("span", { class: "row-sub", text: `${workspaceShort()}, tap to change` })
-        ),
-        h("span", { class: "row-chev", html: ICONS.chevron })
-      );
-      folderRow.addEventListener("click", () => openFolderSheet({ mode: "folder" }));
-      state.body.append(folderRow);
-
-      // Older servers only send `sessions`; keep those chats visible rather than an empty sheet.
-      const folders = Array.isArray(response?.folders)
-        ? response.folders
-        : [{ cwd: response?.cwd || S.workspace, dir: "", sessions: Array.isArray(response?.sessions) ? response.sessions : [] }];
-      const total = folders.reduce((count, folder) => count + (folder.sessions?.length || 0), 0);
-      if (!total) {
-        state.body.append(h("div", { class: "sheet-note", text: "No chats yet. New chat starts one in this folder." }));
-        return;
-      }
-
-      for (const folder of folders) {
-        const active = Boolean(folder.cwd) && folder.cwd === S.workspace;
-        state.body.append(
-          h("div", {
-            class: "sheet-section sheet-section-path",
-            text: `${shortPath(folder.cwd || basename(folder.dir))}${active ? " (current folder)" : ""}`,
-          })
-        );
-        for (const session of folder.sessions || []) {
-          const current = session.path === S.state.sessionFile;
-          const row = h(
-            "button",
-            { class: "row", type: "button", "aria-selected": String(Boolean(current)) },
-            h("span", { class: "row-icon", html: ICONS.chat }),
-            h(
-              "span",
-              { class: "row-main" },
-              h("span", { class: "row-title", text: session.name || basename(session.path).replace(/\.jsonl$/, "") }),
-              h("span", { class: "row-sub", text: [relativeTime(session.mtime), formatBytes(session.size)].filter(Boolean).join(" · ") })
-            ),
-            h("span", { class: "row-check", html: ICONS.check })
-          );
-          row.addEventListener("click", async () => {
-            try {
-              // One call: the server also restarts the child in the session's own folder.
-              const opened = await api("POST", "/api/open-session", { path: session.path });
-              closeSheet();
-              resetConversation();
-              await refreshBootstrap({ quiet: true });
-              showToast(opened?.restarted ? "Chat opened in its folder" : "Chat opened", "success");
-            } catch (error) {
-              showToast(error.message || "could not switch session", "error");
-            }
-          });
-          state.body.append(row);
-        }
-      }
-    })
-    .catch((error) => {
-      if (S.sheet !== state) return;
-      state.body.textContent = "";
-      state.body.append(h("div", { class: "sheet-note", text: error.message || "could not list sessions" }));
-    });
+// ------------------------------------------------------------------- pages
+// Chats and settings cover the conversation. They stack, so going back returns to the one before.
+function openPage({ id, title, from = "left", actions = [], body = [] }) {
+  const root = $("pageRoot");
+  const back = h("button", { class: "icon-btn", type: "button", "aria-label": "Back", html: ICONS.back });
+  const bodyEl = h("div", { class: "page-body" }, body);
+  const node = h(
+    "section",
+    { class: `page page-from-${from}`, role: "dialog", "aria-modal": "true", "aria-labelledby": `page-${id}`, tabindex: "-1" },
+    h("header", { class: "page-head" }, back, h("h2", { class: "page-title", id: `page-${id}`, text: title }), actions),
+    bodyEl
+  );
+  const page = { id, node, body: bodyEl, previous: document.activeElement, update: null };
+  page.watcher = watchBack(() => closePage(page));
+  back.addEventListener("click", () => closePage(page));
+  const below = S.pages.at(-1);
+  if (below) below.node.inert = true;
+  S.pages.push(page);
+  setBehindPages(true);
+  root.append(node);
+  void node.offsetWidth; // the slide needs a first position to start from
+  root.classList.add("open");
+  node.classList.add("open");
+  node.focus({ preventScroll: true });
+  return page;
 }
 
-/**
- * Folder picker. `mode: "new"` creates a chat in the chosen folder; `mode: "folder"` only
- * moves the workspace. Browsing never changes anything — the primary action commits.
- */
-function openFolderSheet({ mode = "new" } = {}) {
+function closePage(page) {
+  const index = S.pages.indexOf(page);
+  if (index < 0) return;
+  for (const item of S.pages.splice(index)) {
+    item.watcher?.destroy();
+    item.node.classList.remove("open");
+    item.node.inert = true;
+    window.setTimeout(() => item.node.remove(), 260);
+  }
+  const below = S.pages.at(-1);
+  if (below) below.node.inert = false;
+  else {
+    $("pageRoot").classList.remove("open");
+    setBehindPages(false);
+  }
+  if (page.previous?.isConnected) page.previous.focus({ preventScroll: true });
+}
+
+function closePages() {
+  if (S.pages.length) closePage(S.pages[0]);
+}
+
+function setBehindPages(behind) {
+  for (const node of [document.querySelector(".topbar"), transcript, $("dock")]) node.inert = behind;
+}
+
+/** A tappable line: icon, title, optional second line, value and arrow. */
+function rowButton({ icon, title, sub, value, chevron = false, danger = false, onClick }) {
+  return h(
+    "button",
+    { class: danger ? "row row-danger" : "row", type: "button", onclick: onClick },
+    icon ? h("span", { class: "row-icon", html: icon }) : null,
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: title }), sub ? h("span", { class: "row-sub", text: sub }) : null),
+    value ? h("span", { class: "row-value", text: value }) : null,
+    chevron ? h("span", { class: "row-chev", html: ICONS.chevron }) : null
+  );
+}
+
+/** Touch and hold, or right-click. The tap that ends a hold does not also open the row. */
+function onHold(node, action) {
+  let timer = 0;
+  let held = false;
+  let x = 0;
+  let y = 0;
+  const cancel = () => {
+    window.clearTimeout(timer);
+    timer = 0;
+  };
+  node.addEventListener("pointerdown", (event) => {
+    held = false;
+    if (event.button) return;
+    x = event.clientX;
+    y = event.clientY;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      held = true;
+      buzz(12);
+      action();
+    }, 450);
+  });
+  node.addEventListener("pointermove", (event) => {
+    if (timer && Math.hypot(event.clientX - x, event.clientY - y) > 10) cancel();
+  });
+  for (const type of ["pointerup", "pointercancel", "pointerleave"]) node.addEventListener(type, cancel);
+  node.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    const touching = timer !== 0;
+    cancel();
+    if (held) return;
+    held = touching;
+    action();
+  });
+  node.addEventListener(
+    "click",
+    (event) => {
+      if (!held) return;
+      held = false;
+      event.stopImmediatePropagation();
+    },
+    true
+  );
+}
+
+function buzz(ms = 6) {
+  if (prefs.get("vibrate")) navigator.vibrate?.(ms);
+}
+
+// ------------------------------------------------------------------- chats
+function chatGroup(timestamp) {
+  const today = new Date().setHours(0, 0, 0, 0);
+  const days = Math.ceil((today - timestamp) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days <= 7) return "Last 7 days";
+  if (days <= 30) return "Last 30 days";
+  const date = new Date(timestamp);
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return date.toLocaleDateString([], { month: "long", year });
+}
+
+function chatTime(timestamp) {
+  const date = new Date(timestamp);
+  const days = Math.ceil((new Date().setHours(0, 0, 0, 0) - timestamp) / 86_400_000);
+  if (days <= 1) return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (days <= 7) return date.toLocaleDateString([], { weekday: "short" });
+  return date.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function folderName(cwd) {
+  const short = shortPath(cwd);
+  return short === "~" ? "Home" : basename(short);
+}
+
+function openChatsPage() {
+  if (S.pages.some((page) => page.id === "chats")) return;
+  const search = h("input", {
+    class: "field",
+    type: "search",
+    placeholder: "Search",
+    "aria-label": "Search chats",
+    autocomplete: "off",
+    autocapitalize: "off",
+    spellcheck: "false",
+    enterkeyhint: "search",
+  });
+  const list = h("div", { class: "chat-list" });
+  const page = openPage({
+    id: "chats",
+    title: "Chats",
+    actions: [
+      h("button", { class: "icon-btn", type: "button", "aria-label": "Settings", html: ICONS.gear, onclick: openSettingsPage }),
+      h("button", { class: "icon-btn", type: "button", "aria-label": "New chat", html: ICONS.plus, onclick: newChat }),
+    ],
+    body: [h("div", { class: "search" }, h("span", { html: ICONS.search }), search), list],
+  });
+
+  const draw = () => {
+    list.textContent = "";
+    if (!S.chats) {
+      list.append(h("p", { class: "sheet-note", text: page.error || "Loading chats…" }));
+      return;
+    }
+    const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = S.chats.filter((chat) => {
+      const text = `${chat.name} ${chat.preview || ""} ${shortPath(chat.cwd)}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+    if (!found.length) {
+      list.append(h("p", { class: "sheet-note", text: words.length ? "No chats match that." : "No chats yet. Tap + to start one." }));
+      return;
+    }
+    let group = "";
+    for (const chat of found) {
+      const next = chatGroup(chat.mtime);
+      if (next !== group) list.append(h("h3", { class: "chat-group", text: next }));
+      group = next;
+      list.append(chatRow(chat, load));
+    }
+    if (!words.length) list.append(h("p", { class: "chat-hint", text: "Hold a chat to rename or delete it." }));
+  };
+  const load = async () => {
+    try {
+      const response = await api("GET", "/api/sessions");
+      const folders = Array.isArray(response?.folders) ? response.folders : [{ cwd: response?.cwd, sessions: response?.sessions }];
+      S.chats = folders
+        .flatMap((folder) => (folder.sessions || []).map((chat) => ({ ...chat, cwd: chat.cwd || folder.cwd || "" })))
+        .sort((a, b) => b.mtime - a.mtime);
+    } catch (error) {
+      if (error.status === 401) return showLogin();
+      page.error = "The chats could not be loaded. Check the connection and try again.";
+    }
+    draw();
+  };
+  let streaming = S.streaming;
+  page.update = () => {
+    if (streaming === S.streaming) return;
+    streaming = S.streaming;
+    draw();
+  };
+  search.addEventListener("input", draw);
+  draw();
+  void load();
+}
+
+function chatRow(chat, reload) {
+  const current = chat.path === S.state.sessionFile;
+  const working = current && S.streaming;
+  const preview = h("span", { class: "chat-preview", text: working ? "Working…" : chat.preview || "No messages yet" });
+  const row = h(
+    "button",
+    { class: working ? "chat chat-working" : "chat", type: "button", "aria-current": current ? "true" : null },
+    h("span", { class: "chat-line" }, h("span", { class: "chat-name", text: chat.name || "New chat" }), h("span", { class: "chat-time", text: chatTime(chat.mtime) })),
+    h("span", { class: "chat-line" }, preview, h("span", { class: "chat-folder", text: folderName(chat.cwd) }))
+  );
+  onHold(row, () => openChatMenu(chat, reload));
+  row.addEventListener("click", () => openChat(chat, preview));
+  return row;
+}
+
+let switching = false;
+async function openChat(chat, preview) {
+  if (switching) return;
+  if (chat.path === S.state.sessionFile) {
+    closePages();
+    return;
+  }
+  if (!(await finishRun("Open another chat?"))) return;
+  switching = true;
+  const before = preview.textContent;
+  // Another folder means pi restarts there, which takes a moment.
+  preview.textContent = "Opening…";
+  try {
+    await api("POST", "/api/open-session", { path: chat.path });
+    resetConversation();
+    await refreshBootstrap({ quiet: true });
+    closePages();
+  } catch (error) {
+    preview.textContent = before;
+    showToast(error.message || "could not open that chat", "error");
+  } finally {
+    switching = false;
+  }
+}
+
+async function newChat() {
+  if (switching) return;
+  if (!S.messages.length && !S.streaming) {
+    closePages();
+    return;
+  }
+  if (!(await finishRun("Start a new chat?"))) return;
+  switching = true;
+  try {
+    const response = await api("POST", "/api/new-session", {});
+    if (response?.cancelled) {
+      showToast("an extension kept this chat open", "warning");
+      return;
+    }
+    resetConversation();
+    await refreshBootstrap({ quiet: true });
+    closePages();
+  } catch (error) {
+    showToast(error.message || "could not start a new chat", "error");
+  } finally {
+    switching = false;
+  }
+}
+
+/** Leaving a chat stops pi, so ask first. Resolves false when the user would rather wait. */
+function finishRun(title) {
+  if (!S.streaming) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const sheet = openSheet({
+      title,
+      subtitle: "pi is still working in this chat and would have to stop.",
+      actions: [
+        { label: "Keep working", class: "btn", onClick: closeSheet },
+        {
+          label: "Stop pi",
+          class: "btn btn-primary",
+          onClick: async () => {
+            sheet.onClose = null;
+            closeSheet();
+            await abortRun();
+            for (let tries = 0; S.streaming && tries < 50; tries++) await new Promise((next) => setTimeout(next, 100));
+            if (S.streaming) showToast("pi has not stopped yet, try again in a moment", "warning");
+            resolve(!S.streaming);
+          },
+        },
+      ],
+    });
+    sheet.onClose = () => resolve(false);
+  });
+}
+
+function openChatMenu(chat, reload) {
+  openSheet({
+    title: chat.name || "New chat",
+    subtitle: shortPath(chat.cwd),
+    body: [
+      rowButton({ icon: ICONS.pencil, title: "Rename", onClick: () => openRenameSheet(chat, reload) }),
+      rowButton({ icon: ICONS.trash, title: "Delete", danger: true, onClick: () => openDeleteChatSheet(chat, reload) }),
+    ],
+  });
+}
+
+function openRenameSheet(chat, reload) {
+  const field = h("input", { class: "field", type: "text", value: chat.name, maxlength: 120, "aria-label": "Name", autocomplete: "off", enterkeyhint: "done" });
+  const errorEl = h("p", { class: "field-error", role: "alert", hidden: true });
+  const save = async () => {
+    const name = field.value.trim();
+    if (!name) return;
+    try {
+      await api("POST", "/api/rename-session", { path: chat.path, name });
+      if (chat.path === S.state.sessionFile) {
+        S.state.sessionName = name;
+        renderHeader();
+      }
+      closeSheet();
+      void reload();
+    } catch (error) {
+      errorEl.textContent = error.message || "could not rename the chat";
+      errorEl.hidden = false;
+    }
+  };
+  field.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    void save();
+  });
+  openSheet({
+    title: "Rename chat",
+    body: [field, errorEl],
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      { label: "Save", class: "btn btn-primary", onClick: save },
+    ],
+  });
+  field.select();
+}
+
+function openDeleteChatSheet(chat, reload) {
+  openSheet({
+    title: "Delete this chat?",
+    subtitle: `“${chat.name || "New chat"}” leaves the list. Its file moves to ~/.pi-mobile/deleted-chats on your computer.`,
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      {
+        label: "Delete",
+        class: "btn btn-danger",
+        onClick: async () => {
+          closeSheet();
+          try {
+            const { wasOpen } = await api("POST", "/api/delete-session", { path: chat.path });
+            if (wasOpen) {
+              resetConversation();
+              await refreshBootstrap({ quiet: true });
+            }
+            void reload();
+          } catch (error) {
+            showToast(error.message || "could not delete the chat", "error");
+          }
+        },
+      },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------- settings
+function choiceRow(title, name, options) {
+  const group = h("div", { class: "choice", role: "radiogroup", "aria-label": title });
+  for (const [value, label] of options) {
+    const button = h("button", { type: "button", role: "radio", "aria-checked": String(prefs.get(name) === value), text: label });
+    button.addEventListener("click", () => {
+      prefs.set(name, value);
+      for (const other of group.children) other.setAttribute("aria-checked", String(other === button));
+    });
+    group.append(button);
+  }
+  return h("div", { class: "setting" }, h("span", { class: "row-title", text: title }), group);
+}
+
+function switchRow(title, sub, on, onChange) {
+  const row = h(
+    "button",
+    { class: "row", type: "button", role: "switch", "aria-checked": String(Boolean(on)) },
+    h("span", { class: "row-main" }, h("span", { class: "row-title", text: title }), sub ? h("span", { class: "row-sub", text: sub }) : null),
+    h("span", { class: "switch", "aria-hidden": "true" })
+  );
+  row.addEventListener("click", async () => {
+    const next = row.getAttribute("aria-checked") !== "true";
+    row.setAttribute("aria-checked", String(next));
+    try {
+      await onChange(next);
+    } catch (error) {
+      row.setAttribute("aria-checked", String(!next));
+      showToast(error.message || "that setting could not be saved", "error");
+    }
+  });
+  return row;
+}
+
+function openSettingsPage() {
+  const page = openPage({ id: "settings", title: "Settings", from: "right" });
+  let uploads = null;
+  const group = (title, ...rows) => h("section", { class: "setting-group" }, h("h3", { text: title }), h("div", { class: "card" }, rows));
+  const draw = () => {
+    const level = S.state.thinkingLevel;
+    page.body.textContent = "";
+    appendAll(page.body, [
+      group(
+        "Look",
+        choiceRow("Theme", "theme", [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]]),
+        choiceRow("Text size", "text", [["small", "Small"], ["normal", "Normal"], ["large", "Large"]])
+      ),
+      group(
+        "Writing",
+        switchRow("Enter sends the message", "Off: Enter starts a new line", prefs.get("enterSends"), (on) => {
+          prefs.set("enterSends", on);
+          applyEnterKey();
+        }),
+        navigator.vibrate
+          ? switchRow("Vibration", "A light tap when you slide or hold", prefs.get("vibrate"), (on) => {
+              prefs.set("vibrate", on);
+              buzz(12);
+            })
+          : null
+      ),
+      group(
+        "pi",
+        rowButton({ title: "Model", value: modelLabel(), chevron: true, onClick: openModelSheet }),
+        rowButton({ title: "Thinking", value: level ? thinkingName(level) : "", chevron: true, onClick: openThinkingSheet }),
+        switchRow(
+          "Shorten long chats",
+          "pi sums up older messages when the context is nearly full. This also applies to pi on your computer.",
+          S.state.autoCompactionEnabled !== false,
+          async (enabled) => {
+            await api("POST", "/api/auto-compaction", { enabled });
+            S.state.autoCompactionEnabled = enabled;
+          }
+        )
+      ),
+      group(
+        "Your computer",
+        rowButton({
+          title: "Uploaded files",
+          sub: "Kept in ~/.pi-mobile/uploads",
+          value: uploads ? (uploads.count ? `${uploads.count} · ${formatBytes(uploads.bytes)}` : "None") : "",
+          chevron: Boolean(uploads?.count),
+          onClick: () => uploads?.count && openClearUploadsSheet(uploads, load),
+        }),
+        h("div", { class: "row" }, h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Connected to" })), h("span", { class: "row-value", text: location.hostname })),
+        h("div", { class: "row" }, h("span", { class: "row-main" }, h("span", { class: "row-title", text: "Version" })), h("span", { class: "row-value", text: S.version || "–" })),
+        rowButton({ title: "Sign out", danger: true, onClick: openSignOutSheet })
+      ),
+    ]);
+  };
+  const load = async () => {
+    try {
+      uploads = (await api("GET", "/api/storage")).uploads;
+      draw();
+    } catch {
+      // The rest of the page works without the total.
+    }
+  };
+  const shown = () => `${modelLabel()} ${S.state.thinkingLevel} ${S.state.autoCompactionEnabled}`;
+  let last = shown();
+  page.update = () => {
+    if (shown() === last) return;
+    last = shown();
+    draw();
+  };
+  draw();
+  void load();
+}
+
+function openClearUploadsSheet(uploads, reload) {
+  openSheet({
+    title: uploads.count === 1 ? "Delete the uploaded file?" : `Delete ${uploads.count} uploaded files?`,
+    subtitle: `This frees ${formatBytes(uploads.bytes)} on your computer and cannot be undone. Older chats that mention these files can no longer open them.`,
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      {
+        label: "Delete",
+        class: "btn btn-danger",
+        onClick: async () => {
+          closeSheet();
+          try {
+            await api("POST", "/api/clear-uploads");
+          } catch (error) {
+            showToast(error.message || "the files could not be deleted", "error");
+          }
+          void reload();
+        },
+      },
+    ],
+  });
+}
+
+function openSignOutSheet() {
+  openSheet({
+    title: "Sign out?",
+    subtitle: "To sign in again you need the token from ~/.pi-mobile/token on your computer.",
+    actions: [
+      { label: "Cancel", class: "btn", onClick: closeSheet },
+      {
+        label: "Sign out",
+        class: "btn btn-danger",
+        onClick: async () => {
+          try {
+            await api("POST", "/api/logout");
+            location.reload();
+          } catch (error) {
+            showToast(error.message || "could not sign out", "error");
+          }
+        },
+      },
+    ],
+  });
+}
+
+function applyEnterKey() {
+  const sends = prefs.get("enterSends");
+  input.enterKeyHint = sends ? "send" : "enter";
+  $("sendHint").textContent = sends ? "Enter" : "Ctrl Enter";
+  $("lineHint").textContent = sends ? "Shift Enter" : "Enter";
+}
+
+/** Folder picker for an empty chat. Browsing never changes anything; the primary action commits. */
+function openFolderSheet() {
   const state = { dir: S.workspace || "~", gen: 0, busy: false };
   const pathField = h("input", {
     class: "field",
@@ -3451,11 +4033,11 @@ function openFolderSheet({ mode = "new" } = {}) {
   const goBtn = h("button", { class: "btn btn-go", type: "button", text: "Open", "aria-label": "Open this path" });
   const sheet = openSheet({
     title: "Choose a folder",
-    subtitle: mode === "new" ? "The new chat runs in this folder." : "Chats run in this folder from now on.",
+    subtitle: "New chats run in this folder from now on.",
     body: [h("div", { class: "field-row" }, pathField, goBtn), errorEl, list],
     actions: [
       { label: "Cancel", class: "btn", onClick: closeSheet },
-      { label: mode === "new" ? "Create chat here" : "Use this folder", class: "btn btn-primary", onClick: () => void commit() },
+      { label: "Use this folder", class: "btn btn-primary", onClick: () => void commit() },
     ],
   });
   const primary = sheet.sheet.querySelector(".sheet-actions .btn-primary");
@@ -3489,7 +4071,7 @@ function openFolderSheet({ mode = "new" } = {}) {
 
     const dirs = Array.isArray(data.dirs) ? data.dirs : [];
     list.append(h("div", { class: "sheet-section", text: "folders" }));
-    if (!dirs.length) list.append(h("div", { class: "sheet-note", text: "No subfolders here. Create the chat in this one." }));
+    if (!dirs.length) list.append(h("div", { class: "sheet-note", text: "No subfolders here." }));
     for (const dir of dirs) {
       const row = h(
         "button",
@@ -3537,19 +4119,10 @@ function openFolderSheet({ mode = "new" } = {}) {
       // The server no-ops when the folder is unchanged, so a typed alias never restarts pi.
       const moved = await api("POST", "/api/workspace", { cwd: target });
       const cwd = moved?.cwd || target;
-      if (mode === "new") {
-        const response = await api("POST", "/api/new-session", {});
-        if (response?.cancelled) {
-          showToast("new session cancelled by an extension", "warning");
-          state.busy = false;
-          if (primary) primary.disabled = false;
-          return;
-        }
-      }
       closeSheet();
       resetConversation();
       await refreshBootstrap({ quiet: true });
-      showToast(mode === "new" ? `New chat in ${shortPath(cwd)}` : `Now working in ${shortPath(cwd)}`, "success");
+      showToast(`Now working in ${shortPath(cwd)}`, "success");
     } catch (error) {
       state.busy = false;
       if (primary) primary.disabled = false;
@@ -3862,7 +4435,13 @@ function onGlobalKey(event) {
       if (dialog) respondDialog(dialog, dialog.method === "confirm" ? { confirmed: false } : { cancelled: true });
     } else {
       closeSheet();
+      event.preventDefault(); // or the browser's own back handling also closes the page underneath
     }
+    return;
+  }
+  if (S.pages.length) {
+    event.preventDefault();
+    closePage(S.pages.at(-1));
   }
 }
 
@@ -3921,6 +4500,88 @@ function registerServiceWorker() {
 }
 
 // --------------------------------------------------------------------- mock
+/** The demo answers for the server, so every page can be tried without a computer behind it. */
+async function mockApi(method, path, body = {}) {
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const demo = S.demo;
+  const open = (chat) => {
+    demo.boot = {
+      state: { ...S.state, sessionFile: chat.path, sessionName: chat.name, isStreaming: false },
+      stats: { ...S.stats, contextUsage: { tokens: chat.messages?.length ? 14200 : 0, contextWindow: 200000 }, cost: chat.messages?.length ? 0.08 : 0 },
+      messages: chat.messages || [],
+      queue: { steering: [], followUp: [] },
+      workspace: chat.cwd,
+    };
+  };
+  switch (path.split("?")[0]) {
+    case "/api/bootstrap":
+      return demo.boot;
+    case "/api/sessions":
+      return { folders: [{ cwd: "", sessions: demo.chats }] };
+    case "/api/open-session":
+      open(demo.chats.find((chat) => chat.path === body.path));
+      return { ok: true };
+    case "/api/new-session":
+      open({ path: `/demo/${Date.now()}`, name: "", cwd: S.workspace });
+      return { ok: true };
+    case "/api/workspace":
+      open({ path: `/demo/${Date.now()}`, name: "", cwd: body.cwd.replace(/^~/, "/home/you") });
+      return { ok: true, cwd: demo.boot.workspace };
+    case "/api/rename-session":
+      demo.chats.find((chat) => chat.path === body.path).name = body.name;
+      return { ok: true };
+    case "/api/delete-session": {
+      const wasOpen = body.path === S.state.sessionFile;
+      demo.chats = demo.chats.filter((chat) => chat.path !== body.path);
+      if (wasOpen) open({ path: `/demo/${Date.now()}`, name: "", cwd: S.workspace });
+      return { ok: true, wasOpen };
+    }
+    case "/api/dirs": {
+      const dir = decodeURIComponent(path.split("path=")[1] || "~").replace(/^~/, "/home/you");
+      const names = dir === "/home/you" ? ["pi-mobile", "website", "thesis", "scripts"] : ["src", "test"];
+      return { path: dir, home: "/home/you", parent: dir === "/home/you" ? null : dir.replace(/\/[^/]+$/, ""), dirs: names.map((name) => ({ name, path: `${dir}/${name}` })) };
+    }
+    case "/api/model":
+      return { model: S.models.find((model) => model.id === body.modelId) };
+    case "/api/thinking":
+      return { level: body.level };
+    case "/api/storage":
+      return { uploads: demo.uploads };
+    case "/api/clear-uploads":
+      demo.uploads = { count: 0, bytes: 0 };
+      return { ok: true };
+    case "/api/auto-compaction":
+      return { ok: true };
+    default:
+      throw new ApiError(0, "This is a demo, so nothing is sent.");
+  }
+}
+
+function mockChats(now) {
+  const hour = 3_600_000;
+  const chat = (id, hours, cwd, name, asked, answer) => ({
+    path: `/demo/${id}`,
+    name,
+    cwd: `/home/you${cwd}`,
+    mtime: now - hours * hour,
+    size: 48_000,
+    preview: answer,
+    messages: [
+      { role: "user", content: asked, timestamp: now - hours * hour - 60_000 },
+      { role: "assistant", model: "claude-sonnet-4", content: [{ type: "text", text: answer }], stopReason: "stop", timestamp: now - hours * hour },
+    ],
+  });
+  return [
+    { path: S.state.sessionFile, name: S.state.sessionName, cwd: S.workspace, mtime: now, size: 91_000, preview: "The race is fixed. Running the suite three times to confirm.", messages: S.messages },
+    chat("nav", 3, "/website", "Make the menu work on phones", "The menu is cut off on my phone. Can you fix it?", "Fixed. The menu now opens full width below 600px and closes when you tap outside it."),
+    chat("backup", 27, "", "Back up my photos every Sunday", "Set up a weekly backup of ~/Pictures to the external drive.", "Done. A timer runs every Sunday at 10:00 and skips quietly if the drive isn't plugged in."),
+    chat("thesis", 30, "/thesis", "Check the references in chapter 3", "Do all citations in chapter 3 have an entry in the bibliography?", "Two are missing: Rossi 2019 and Chen 2021. The other 34 are fine."),
+    chat("rename", 96, "/scripts", "Rename 400 scans by date", "Rename my scans so they start with the date.", "All 412 files renamed. I kept a list of the old names in renamed.csv."),
+    chat("speed", 24 * 12, "/website", "Why is the home page slow?", "The home page takes 6 seconds to load. Why?", "One 9 MB photo at the top is most of it. As a 1600px WebP it is 180 KB."),
+    chat("budget", 24 * 47, "", "Turn my bank export into a chart", "Can you chart my spending per month from this CSV?", "Here it is: spending.png. December is highest, mostly travel."),
+  ];
+}
+
 function mockPhoto(from, to, sun = true) {
   const canvas = document.createElement("canvas");
   canvas.width = 1200;
@@ -3998,8 +4659,8 @@ function initMock() {
     model: { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4", contextWindow: 200000 },
     thinkingLevel: "medium",
     isStreaming: true,
-    sessionName: "watcher flake",
-    sessionFile: "/home/matifema/.pi-mobile/sessions/pi-mobile/watcher-flake.jsonl",
+    sessionName: "Find the flaky watcher test",
+    sessionFile: "/demo/watcher",
     sessionId: "mock-session",
     messageCount: 9,
   };
@@ -4008,8 +4669,9 @@ function initMock() {
     cost: 0.42,
     contextUsage: { tokens: 60000, contextWindow: 200000, percent: 30 },
   };
-  S.workspace = "/home/matifema/pi-mobile";
-  S.thinkingLevels = ["off", "minimal", "low", "medium", "high"];
+  S.workspace = "/home/you/pi-mobile";
+  S.thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh"];
+  S.version = "demo";
   S.models = [
     { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4", contextWindow: 200000 },
     { provider: "anthropic", id: "claude-opus-4", name: "Opus 4", contextWindow: 200000 },
@@ -4298,11 +4960,17 @@ function initMock() {
     S.dialogs = [mockDialog(method)];
   }
 
+  S.demo = { chats: mockChats(now), uploads: { count: 12, bytes: 41_300_000 }, boot: null };
+  // The sample chat is short; this stands in for a longer one so the breakdown has something to show.
+  const words = (tokens) => "word".repeat(tokens);
+  S.demo.context = (path) =>
+    path === "/demo/watcher" && [
+      { role: "user", content: words(5200) },
+      { role: "assistant", content: [{ type: "thinking", thinking: words(9400) }, { type: "text", text: words(7100) }] },
+      { role: "toolResult", content: words(26500) },
+    ];
   renderAll();
   queueDialogs();
-  window.setTimeout(() => {
-    showToast("pi wants to run: bun test test/watcher.test.ts", "warning", 12000, "notify");
-  }, 350);
 }
 
 // --------------------------------------------------------------------- go

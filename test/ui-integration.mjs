@@ -185,11 +185,36 @@ await page.screenshot({ path: `${OUT}/app-mobile-palette.png` });
 await page.keyboard.press("Escape");
 
 await page.click("#sessionBtn");
-await page.waitForSelector(".sheet-root.open .row", { timeout: 10_000 });
+await page.waitForSelector(".chat", { timeout: 10_000 });
 await page.waitForTimeout(300);
-check((await page.locator(".sheet-body .row").count()) > 0, "session sheet lists phone sessions");
-await page.screenshot({ path: `${OUT}/app-mobile-sessions.png` });
+check((await page.locator(".chat[aria-current]").count()) === 1, "the chat list marks the open chat");
+await page.screenshot({ path: `${OUT}/app-mobile-chats.png` });
+await page.click('#pageRoot [aria-label="Settings"]');
+await page.waitForFunction(() => /None|MB|kB| B/.test(document.querySelector(".page.open:last-child")?.textContent || ""), null, { timeout: 10_000 });
+const shorten = page.locator('[role="switch"]:has-text("Shorten long chats")');
+await shorten.click();
+await page.waitForTimeout(300);
+const compaction = () => page.evaluate(async () => (await (await fetch("/api/bootstrap")).json()).state.autoCompactionEnabled);
+check((await shorten.getAttribute("aria-checked")) === "false" && (await compaction()) === false, "a setting for pi reaches pi");
+await shorten.click();
+await page.waitForTimeout(300);
+await page.click('.row:has-text("Thinking")');
+await page.waitForSelector(".think-track input");
+await page.waitForTimeout(400);
+await page.keyboard.press("Home");
+await page.waitForTimeout(400);
+check(
+  (await page.evaluate(async () => (await (await fetch("/api/bootstrap")).json()).state.thinkingLevel)) === "off" &&
+    (await page.textContent("#thinkingBtn")) === "No thinking",
+  "the thinking slider reaches pi"
+);
 await page.keyboard.press("Escape");
+await page.waitForTimeout(300);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(400);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(400);
+check((await page.locator(".page").count()) === 0 && !(await page.$eval("#dock", (el) => el.inert)), "Escape leaves a sheet, settings and the chat list one at a time");
 await mobile.ctx.close();
 
 // ---------------------------------------------------------------- desktop
@@ -303,6 +328,136 @@ for (const [name, viewport] of [
     await drag(320, 12, 16);
     check(!(await sheetOpen()), "pulling the sheet down closes it");
 
+    // Context: every part has a row, and the parts add up to what pi reports.
+    await mockPage.click("#ctxBtn");
+    await mockPage.waitForTimeout(500);
+    const tokens = (text) => (text.endsWith("k") ? Number(text.slice(0, -1)) * 1000 : Number(text));
+    const parts = await mockPage.$$eval(".ctx-legend button", (rows) => rows.map((row) => [row.dataset.part, row.querySelector(".ctx-tokens").textContent]));
+    const usedTokens = parts.filter(([id]) => id !== "free").reduce((total, [, text]) => total + tokens(text), 0);
+    check(parts.length === 6 && Math.abs(usedTokens - 60_000) < 300, "the context breakdown adds up to pi's total");
+    await mockPage.click('.ctx-legend [data-part="tools"]');
+    check((await mockPage.locator(".ctx-bar .dim").count()) === 5, "tapping a part singles it out in the bar");
+    await mockPage.click(".sheet-close");
+    await mockPage.waitForTimeout(300);
+
+    // Thinking: the thumb follows a finger, then settles on the nearest level.
+    await mockPage.click("#thinkingBtn");
+    await mockPage.waitForTimeout(500);
+    const track = await mockPage.locator(".think-track input").boundingBox();
+    const finger = (share) => [{ x: track.x + 12 + (track.width - 24) * share, y: track.y + track.height / 2 }];
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: finger(0.6) });
+    for (const share of [0.68, 0.75, 0.83]) await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: finger(share) });
+    await mockPage.waitForTimeout(80);
+    check((await mockPage.textContent(".sheet-title")) === "High thinking", "sliding shows the level under the finger");
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await mockPage.waitForTimeout(500);
+    check(
+      (await mockPage.$eval(".think-track input", (el) => Number(el.value))) === 4 && (await mockPage.textContent("#thinkingBtn")) === "Think high",
+      "letting go settles on the level and saves it"
+    );
+    check(
+      await mockPage.evaluate(() => {
+        const line = document.querySelector(".think-line span").getBoundingClientRect().right;
+        const box = document.querySelectorAll(".think-track i")[4].getBoundingClientRect();
+        return Math.abs(line - (box.left + box.width / 2)) < 1;
+      }),
+      "the line ends exactly at the chosen level"
+    );
+    await mockPage.click(".sheet-close");
+    await mockPage.waitForTimeout(300);
+
+    // Chats: one list, newest first, with search, hold for rename and delete, and a check before pi is stopped.
+    await mockPage.click("#sessionBtn");
+    await mockPage.waitForSelector(".chat");
+    await mockPage.waitForTimeout(350);
+    const names = () => mockPage.$$eval(".chat-name", (els) => els.map((el) => el.textContent));
+    check((await names()).length === 7 && (await mockPage.locator(".chat-group").count()) >= 4, "chats are one list grouped by day");
+    layout = await overflow(mockPage);
+    check(layout.scrollWidth <= layout.innerWidth, "the chat list has no horizontal overflow");
+    await mockPage.fill(".search .field", "website menu");
+    check((await names()).join() === "Make the menu work on phones", "search looks at titles, messages and folders");
+    await mockPage.fill(".search .field", "");
+    const hold = async (text) => {
+      const box = await mockPage.locator(`.chat:has-text("${text}")`).boundingBox();
+      const at = [{ x: box.x + 60, y: box.y + 20 }];
+      await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at });
+      await mockPage.waitForTimeout(620);
+      await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await mockPage.waitForTimeout(450);
+    };
+    await hold("Rename 400 scans");
+    check((await mockPage.textContent(".sheet-title")) === "Rename 400 scans by date", "holding a chat opens its menu, not the chat");
+    await mockPage.click('.sheet .row:has-text("Rename")');
+    await mockPage.waitForTimeout(400);
+    await mockPage.fill(".sheet .field", "Scans");
+    await mockPage.keyboard.press("Enter");
+    await mockPage.waitForTimeout(600);
+    check((await names()).includes("Scans"), "a chat can be renamed");
+    await hold("Scans");
+    await mockPage.click('.sheet .row:has-text("Delete")');
+    await mockPage.waitForTimeout(400);
+    await mockPage.click(".sheet .btn-danger");
+    await mockPage.waitForTimeout(600);
+    check(!(await names()).includes("Scans"), "a chat can be deleted after confirming");
+    await mockPage.click('.chat:has-text("Check the references")');
+    await mockPage.waitForTimeout(450);
+    check((await mockPage.textContent(".sheet-title")) === "Open another chat?", "leaving a working chat asks before stopping pi");
+    await mockPage.click('.sheet .btn:has-text("Stop pi")');
+    await mockPage.waitForFunction(() => !document.querySelector(".page"), null, { timeout: 5_000 });
+    check(
+      (await mockPage.textContent("#sessionName")) === "Check the references in chapter 3" && (await mockPage.textContent("#thread")).includes("Rossi 2019"),
+      "tapping a chat opens it"
+    );
+    await mockPage.click("#newBtn");
+    await mockPage.waitForTimeout(500);
+    check((await mockPage.isVisible("#empty")) && (await mockPage.textContent("#sessionName")) === "New chat", "+ starts a new chat at once");
+
+    // Settings kept on the phone apply at once and survive a reload.
+    await mockPage.click("#sessionBtn");
+    await mockPage.waitForTimeout(350);
+    await mockPage.click('#pageRoot [aria-label="Settings"]');
+    await mockPage.waitForTimeout(450);
+    await mockPage.click('.choice button:has-text("Light")');
+    await mockPage.click('.choice button:has-text("Large")');
+    await mockPage.click('[role="switch"]:has-text("Enter sends")');
+    await mockPage.reload({ waitUntil: "load" });
+    await mockPage.waitForTimeout(500);
+    const kept = await mockPage.evaluate(() => ({
+      background: getComputedStyle(document.body).backgroundColor,
+      zoom: getComputedStyle(document.getElementById("thread")).zoom,
+      key: document.getElementById("input").enterKeyHint,
+    }));
+    check(kept.background === "rgb(252, 252, 252)" && kept.zoom === "1.15" && kept.key === "enter", "theme, text size and the Enter key survive a reload");
+    await mockPage.fill("#input", "one");
+    await mockPage.focus("#input");
+    await mockPage.keyboard.press("Enter");
+    check((await mockPage.inputValue("#input")) === "one\n", "Enter can start a new line instead of sending");
+    await mockPage.evaluate(() => localStorage.clear());
+
+    // Keyboard. Android shrinks the page, iPhones lay the keyboard over it; the message box must stay whole.
+    const composerFits = (height) =>
+      mockPage.$eval("#composer", (el, bottom) => el.getBoundingClientRect().bottom <= bottom && el.getBoundingClientRect().bottom > bottom - 40, height);
+    check(
+      /interactive-widget=resizes-content/.test(await mockPage.getAttribute('meta[name="viewport"]', "content")) &&
+        !/viewport-fit/.test(await mockPage.getAttribute('meta[name="viewport"]', "content")),
+      "Chrome keeps the page above the keyboard and the gesture bar"
+    );
+    await mockPage.setViewportSize({ width: 390, height: 470 });
+    await mockPage.waitForTimeout(300);
+    check(await composerFits(470), "the message box stays whole when the page shrinks");
+    await mockPage.setViewportSize({ width: 390, height: 844 });
+    await mockPage.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { value: 480, configurable: true });
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await mockPage.waitForTimeout(200);
+    check(await composerFits(480), "the message box stays whole when the keyboard covers the page");
+    await mockPage.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await mockPage.waitForTimeout(200);
+
     // Escape reaches the browser's close request, the same path as Android's back gesture. The app's
     // own Escape handler is held back so only that path can close the sheet.
     await mockPage.click("#ctxBtn");
@@ -311,6 +466,16 @@ for (const [name, viewport] of [
     await mockPage.keyboard.press("Escape");
     await mockPage.waitForTimeout(450);
     check(!(await sheetOpen()), "the back gesture closes the open sheet");
+    await mockPage.click("#sessionBtn");
+    await mockPage.waitForTimeout(400);
+    await mockPage.click('#pageRoot [aria-label="Settings"]');
+    await mockPage.waitForTimeout(400);
+    await mockPage.keyboard.press("Escape");
+    await mockPage.waitForTimeout(400);
+    const afterOne = await mockPage.locator(".page").count();
+    await mockPage.keyboard.press("Escape");
+    await mockPage.waitForTimeout(400);
+    check(afterOne === 1 && (await mockPage.locator(".page").count()) === 0, "the back gesture goes from settings to the chats to the chat");
 
     const multiPage = await ctx.newPage();
     watch(multiPage);

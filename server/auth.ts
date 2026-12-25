@@ -64,14 +64,14 @@ export class Auth {
     return this.isCookie(parseCookies(req.headers.get("cookie"))[COOKIE_NAME]);
   }
 
-  cookieHeader(req: Request): string {
+  cookieHeader(req: Request, signedIn = true): string {
     const secure = req.headers.get("x-forwarded-proto") === "https";
     const attributes = [
-      `${COOKIE_NAME}=${this.cookieValue}`,
+      `${COOKIE_NAME}=${signedIn ? this.cookieValue : ""}`,
       "HttpOnly",
       "SameSite=Strict",
       "Path=/",
-      `Max-Age=${COOKIE_MAX_AGE}`,
+      `Max-Age=${signedIn ? COOKIE_MAX_AGE : 0}`,
     ];
     if (secure) attributes.push("Secure");
     return attributes.join("; ");

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { CLIENT_QUEUE_LIMIT, EventClient, EventHub } from "../server/rpc";
@@ -207,7 +207,7 @@ beforeAll(async () => {
       PI_MOBILE_HOME: workDir,
       PI_MOBILE_CWD: workDir,
       PI_MOBILE_WEB_DIR: webDir,
-      PI_MOBILE_NAME: "mobile",
+      PI_MOBILE_NAME: "test chat",
       PI_BIN: BUN,
       PI_BIN_ARGS: "test/fake-pi.ts",
       FAKE_PI_BOOTSTRAP_EVENT: "1",
@@ -488,9 +488,117 @@ describe("acceptance #1", () => {
     expect(body.cwd).toBe(workDir);
     expect(body.sessions.length).toBeGreaterThanOrEqual(1);
     expect(body.sessions[0].path.startsWith(join(workDir, ".pi-mobile", "sessions"))).toBe(true);
-    expect(body.sessions[0].name).toBe("mobile");
+    expect(body.sessions[0].name).toBe("test chat");
+    expect(typeof body.sessions[0].preview).toBe("string");
     expect(typeof body.sessions[0].mtime).toBe("number");
     expect(body.sessions[0].size).toBeGreaterThan(0);
+  }, 15_000);
+
+  test("chats get a readable title and preview, and can be renamed and set aside", async () => {
+    const post = (path: string, body: unknown) =>
+      fetch(`${BASE}${path}`, {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify(body),
+      });
+    const listed = async (path: string) =>
+      (await (await api("/api/sessions")).json()).sessions.find((session: any) => session.path === path);
+
+    // The shape pi writes, including the name pi-mobile used to give every chat.
+    const path = join(defaultSessionDir(workDir!, workDir!), "2026-01-01T09-00-00-000Z_old.jsonl");
+    const message = (id: string, parentId: string, role: string, text: string) => ({
+      type: "message", id, parentId, timestamp: "2026-01-01T09:00:00.000Z",
+      message: { role, content: [{ type: "text", text }] },
+    });
+    const entries = [
+      { type: "session", version: 3, id: "old", timestamp: "2026-01-01T09:00:00.000Z", cwd: workDir },
+      { type: "session_info", id: "a1", parentId: null, timestamp: "2026-01-01T09:00:00.000Z", name: "mobile" },
+      message("a2", "a1", "user", "Fix the **login** page\n\nUploaded files:\n- /tmp/up/shot.png"),
+      message("a3", "a2", "assistant", "## Done\n\n- The `token` field [works](https://example.com) now"),
+    ];
+    writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    utimesSync(path, 1_767_258_000, 1_767_258_000);
+
+    const before = await listed(path);
+    expect(before.name).toBe("Fix the login page shot.png");
+    expect(before.preview).toBe("Done The token field works now");
+
+    expect((await post("/api/rename-session", { path, name: "  Login\n page " })).status).toBe(200);
+    const renamed = await listed(path);
+    expect(renamed.name).toBe("Login page");
+    expect(renamed.mtime).toBe(before.mtime);
+    const last = JSON.parse(readFileSync(path, "utf8").trim().split("\n").at(-1)!);
+    expect(last).toMatchObject({ type: "session_info", parentId: "a3", name: "Login page" });
+    expect((await post("/api/rename-session", { path, name: " " })).status).toBe(400);
+
+    // Only chats: never the token or any other file on the computer.
+    const secret = join(workDir!, ".pi-mobile", "token");
+    const outside = join(workDir!, "outside.jsonl");
+    writeFileSync(outside, "{}\n");
+    symlinkSync(outside, join(defaultSessionDir(workDir!, workDir!), "link.jsonl"));
+    for (const target of [secret, outside, join(defaultSessionDir(workDir!, workDir!), "link.jsonl"), join(defaultSessionDir(workDir!, workDir!), "argv.json")]) {
+      expect((await post("/api/delete-session", { path: target })).status).toBe(404);
+      expect((await post("/api/rename-session", { path: target, name: "x" })).status).toBe(404);
+      expect(existsSync(target)).toBe(true);
+    }
+    unlinkSync(join(defaultSessionDir(workDir!, workDir!), "link.jsonl"));
+
+    const removed = await post("/api/delete-session", { path });
+    expect(await removed.json()).toEqual({ ok: true, wasOpen: false });
+    expect(await listed(path)).toBeUndefined();
+    expect(existsSync(join(workDir!, ".pi-mobile", "deleted-chats", "2026-01-01T09-00-00-000Z_old.jsonl"))).toBe(true);
+  }, 15_000);
+
+  test("the context breakdown measures pi's own part and adds up to pi's total", async () => {
+    const { contextBreakdown } = await import("../web/context.js");
+    const text = (tokens: number) => "word".repeat(tokens);
+    const messages = [
+      { role: "user", content: text(100) },
+      { role: "assistant", usage: { input: 1000, cacheRead: 9100, cacheWrite: 0 }, content: [{ type: "thinking", thinking: text(200) }, { type: "text", text: text(100) }] },
+      { role: "toolResult", content: [{ type: "text", text: text(600) }] },
+    ];
+    const sum = (parts: Record<string, number>) => Object.values(parts).reduce((total, tokens) => total + tokens, 0);
+    // 10,100 tokens went out with a 100-token question, so 10,000 were pi's.
+    const { parts, free } = contextBreakdown(messages, { tokens: 11_000, contextWindow: 32_000 });
+    expect(parts).toEqual({ setup: 10_000, you: 100, thinking: 200, replies: 100, tools: 600 });
+    expect(free).toBe(21_000);
+    // Dense text: the conversation stretches to fill what pi reports.
+    const dense = contextBreakdown(messages, { tokens: 11_500, contextWindow: 32_000 }).parts;
+    expect(dense.setup).toBe(10_000);
+    expect(dense.tools).toBe(900);
+    // Right after shortening pi reports nothing, and older usage no longer applies.
+    const after = [{ role: "compactionSummary", summary: "…" }, ...messages];
+    expect(sum(contextBreakdown(after, { tokens: null, contextWindow: 32_000 }).parts)).toBe(1000);
+    expect(contextBreakdown(after, { tokens: 5000, contextWindow: 32_000 }).parts.setup).toBe(4000);
+    expect(contextBreakdown([], undefined)).toMatchObject({ used: 0, window: 0, free: 0 });
+  });
+
+  test("settings: compaction, storage and signing out", async () => {
+    const post = (path: string, body: unknown = {}) =>
+      fetch(`${BASE}${path}`, {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify(body),
+      });
+    expect((await post("/api/auto-compaction", { enabled: "no" })).status).toBe(400);
+    expect((await post("/api/auto-compaction", { enabled: false })).status).toBe(200);
+    expect((await (await api("/api/bootstrap")).json()).state.autoCompactionEnabled).toBe(false);
+    await post("/api/auto-compaction", { enabled: true });
+
+    const uploads = join(workDir!, ".pi-mobile", "uploads");
+    mkdirSync(uploads, { recursive: true, mode: 0o700 });
+    mkdirSync(join(uploads, "kept"));
+    writeFileSync(join(uploads, "one.txt"), "12345");
+    const { uploads: usage } = await (await api("/api/storage")).json();
+    expect(usage.count).toBeGreaterThanOrEqual(1);
+    expect(usage.bytes).toBeGreaterThanOrEqual(5);
+    expect((await (await post("/api/clear-uploads")).json()).deleted).toBe(usage.count);
+    expect((await (await api("/api/storage")).json()).uploads).toEqual({ count: 0, bytes: 0 });
+    expect(existsSync(join(uploads, "kept"))).toBe(true);
+
+    const out = await post("/api/logout");
+    expect(out.headers.get("set-cookie")).toMatch(/^pm_session=;.*Max-Age=0/);
+    expect((await fetch(`${BASE}/api/logout`, { method: "POST" })).status).toBe(401);
   }, 15_000);
 
   test("static shell and service worker are served", async () => {
@@ -694,7 +802,7 @@ describe("acceptance #1", () => {
     await sse.waitFor((event) => event.type === "agent_settled", 10_000);
   }, 20_000);
 
-  test("a large transcript is named from its head", async () => {
+  test("a large transcript keeps the name it was given last", async () => {
     const listed = await (await api("/api/sessions")).json();
     const sessionDir = dirname(listed.sessions[0].path);
     const bigPath = join(sessionDir, "big-session.jsonl");
@@ -710,7 +818,7 @@ describe("acceptance #1", () => {
     const body = await (await api("/api/sessions")).json();
     const entry = body.sessions.find((item: any) => item.path === bigPath);
     expect(entry).toBeTruthy();
-    expect(entry.name).toBe("head-name");
+    expect(entry.name).toBe("tail-name");
     expect(entry.size).toBeGreaterThan(3 * 1024 * 1024);
   }, 20_000);
 

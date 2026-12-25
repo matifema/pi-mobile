@@ -23,7 +23,7 @@ names, field names, or event shapes. If something is genuinely impossible, write
 |---|---|
 | `server/index.ts`, `server/rpc.ts`, `server/session.ts`, `server/auth.ts`, `server/static.ts`, `server/sessions.ts` | server agent |
 | `test/fake-pi.ts`, `test/e2e.ts` | server agent |
-| `web/*` (index.html, app.js, styles.css, markdown.js, highlight.js, uploads.js, manifest.webmanifest, sw.js, icons/*) | web agent |
+| `web/*` (index.html, app.js, styles.css, context.js, markdown.js, highlight.js, prefs.js, uploads.js, manifest.webmanifest, sw.js, icons/*) | web agent |
 | `ops/*`, `README.md` | ops agent |
 
 `SPEC.md`, `package.json`, `.gitignore` are written by the orchestrator and are **read-only** to agents.
@@ -36,8 +36,9 @@ names, field names, or event shapes. If something is genuinely impossible, write
 3. `POST /api/login {token}` → 200 `{ok:true}` + `Set-Cookie: pm_session=...; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`
    (add `Secure` when `X-Forwarded-Proto: https`). 401 on wrong token.
 4. `GET /api/login?token=<token>` → same cookie, then `302 /`. This is the URL printed at startup.
-5. `GET /healthz` → `{ok:true, version, piRunning:boolean}` without auth.
-6. Static files are public (they contain no secrets). Unknown `/api/*` → 404 JSON.
+5. `POST /api/logout` expires the cookie on that phone. The token itself does not change.
+6. `GET /healthz` → `{ok:true, version, piRunning:boolean}` without auth.
+7. Static files are public (they contain no secrets). Unknown `/api/*` → 404 JSON.
 
 ## HTTP API
 
@@ -61,7 +62,12 @@ All success bodies include `ok: true` unless stated otherwise.
 | POST | `/api/upload` | `?name=`, raw body ≤ 500 MB | `{ok:true, path, name, size}` (413 above the limit) |
 | GET | `/api/dirs` | `?path=&all=1` | `{ok:true, path, parent, home, dirs:[{name,path}], truncated}` |
 | POST | `/api/bash` | `{command}` | `{ok:true, output, exitCode, cancelled, truncated?}` |
-| GET | `/api/sessions` | – | `{ok:true, cwd, sessions:[{path,name,mtime,size,cwd}], folders:[{cwd,dir,sessions}]}` |
+| GET | `/api/sessions` | – | `{ok:true, cwd, sessions:[{path,name,preview,mtime,size,cwd}], folders:[{cwd,dir,sessions}]}` |
+| POST | `/api/rename-session` | `{path, name}` | `{ok:true, name}` (keeps the chat's place in the list) |
+| POST | `/api/delete-session` | `{path}` | `{ok:true, wasOpen}` (moves the file to `~/.pi-mobile/deleted-chats`; 409 while pi works in it) |
+| POST | `/api/auto-compaction` | `{enabled}` | `{ok:true, enabled}` (pi saves this for the terminal too) |
+| GET | `/api/storage` | – | `{ok:true, uploads:{count, bytes}}` |
+| POST | `/api/clear-uploads` | – | `{ok:true, deleted}` (permanent) |
 | GET | `/api/events` | SSE, `Last-Event-ID` supported | see SSE |
 
 ### `GET /api/bootstrap`
@@ -121,7 +127,7 @@ data: {"seq":129,"at":1733234401000,"type":"message_update", ...raw pi record...
 ```
 spawn(PI_BIN, ["--mode","rpc",
   "--session-dir", sessionDir,
-  "--name", name,
+  ...(PI_MOBILE_NAME ? ["--name", PI_MOBILE_NAME] : []),
   ...(approve ? ["--approve"] : []),
   ...(extraArgs)])
 cwd: workspace
@@ -130,6 +136,8 @@ cwd: workspace
 - Default `sessionDir = ~/.pi/agent/sessions/--<cwd transformed>--` **plus** a `--session-dir` of
   `~/.pi-mobile/sessions/<slug-of-cwd>` so phone sessions never pollute TUI sessions.
   Document this in README; use `PI_MOBILE_SESSION_DIR` to override.
+- A chat is titled by its own name, else by the first thing asked. Older chats all named "mobile"
+  count as unnamed. Renaming and deleting only accept files inside pi-mobile's chat folders.
 - Default workspace: `PI_MOBILE_CWD` or `process.env.HOME`.
 - `PI_MOBILE_APPROVE=1` adds `--approve` (trust project-local extensions/skills). Default off.
 - Read stdout as bytes, split on `\n` only, strip `\r`. Never use `readline`.
@@ -164,7 +172,7 @@ are the ones pi.dev uses.
 - Sheets close by dragging the title down, with the back gesture, or with the close button. Questions
   from pi ignore drag and back, so a stray gesture never answers them.
 - Code uses pi.dev's code colours (`web/highlight.js`). Colouring must never change the text.
-- Layout: one top bar (session name with state or folder under it, context % and ring, new chat),
+- Layout: one top bar (back to the chats, chat title with state or folder under it, context % and ring, new chat),
   scrolling transcript, composer with safe-area padding. An arrow above the composer returns to the
   newest message. `#stateBtn` stays as screen-reader text (`idle` / `streaming` / `offline`).
 - User messages: right-aligned blue bubble. Assistant: full width, no bubble, text on `--bg`.
@@ -178,6 +186,21 @@ are the ones pi.dev uses.
 - Code blocks: `--surface`, mono 13.5px, copy button top-right.
 - Composer: auto-growing textarea (max 6 rows) with a bar below it: attach, model, thinking level,
   send. Stop replaces send while streaming. Placeholder `Message pi`.
+- Chats and settings are full pages (a side panel from 720px) that stack: chat list, then settings.
+  Back, Escape and the back gesture leave one at a time. The list is flat, newest first, grouped by
+  day, across all folders; holding a chat offers rename and delete. Leaving a chat while pi works
+  asks first, because it stops pi. `+` starts a chat at once in the current folder.
+- Settings hold only what works: look and writing are kept on the phone (`web/prefs.js`, loaded in
+  `<head>` so the theme never flashes), the rest goes to pi or the server.
+- Context sheet: one segmented bar and a row per part. pi reports only the total; its own part is
+  measured from the first request, the rest is estimated and scaled to fit (`web/context.js`). The
+  `--c-*` colours were checked for colour-blind separation in both themes; check again if they change.
+- Thinking sheet: one slim line and a round thumb that settles on the nearest level. The heading
+  names the level and slides in from the side the thumb moves to.
+- Keyboard: `interactive-widget=resizes-content` lets Chrome shrink the page. Do not add
+  `viewport-fit=cover` on Android: the page then reaches under the gesture bar and the open keyboard
+  hides that much of the composer. `prefs.js` adds it on iPhones only, where `syncViewport()` follows
+  the visible part instead.
 - Model sheet: current model and provider first, search field above 8 models.
 - Command palette: typing `/` in composer opens a sheet above the composer listing commands grouped
   by source (Skills / Prompts / Extensions) with filtered fuzzy match; tapping inserts `/name `.

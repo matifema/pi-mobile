@@ -1,13 +1,20 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Auth } from "./auth";
 import { listDirectories } from "./dirs";
 import { RpcError } from "./rpc";
 import { PiSupervisor, resolveSupervisorConfig } from "./session";
-import { listSessionFolders, listSessions, readSessionCwd } from "./sessions";
+import {
+  listSessionFolders,
+  listSessions,
+  readSessionCwd,
+  renameSessionFile,
+  sessionFileIn,
+  setAsideSession,
+} from "./sessions";
 import { defaultWebRoot, serveStatic } from "./static";
-import { MAX_UPLOAD_BYTES, saveUpload, UploadTooLarge } from "./uploads";
+import { clearUploads, MAX_UPLOAD_BYTES, saveUpload, uploadUsage, UploadTooLarge } from "./uploads";
 import packageJson from "../package.json" with { type: "json" };
 
 const VERSION = packageJson.version;
@@ -149,6 +156,7 @@ function normalizeImages(raw: unknown): NormalizedImage[] {
 
 const config = resolveSupervisorConfig();
 const uploadsDir = join(process.env.PI_MOBILE_HOME || process.env.HOME || ".", ".pi-mobile", "uploads");
+const deletedChatsDir = join(process.env.PI_MOBILE_HOME || process.env.HOME || ".", ".pi-mobile", "deleted-chats");
 const auth = new Auth();
 const supervisor = new PiSupervisor(config);
 supervisor.start();
@@ -186,6 +194,10 @@ const server = Bun.serve({
 
       if (path.startsWith("/api/")) {
         if (!auth.isAuthenticated(req)) return fail("unauthorized", 401);
+      }
+
+      if (path === "/api/logout" && req.method === "POST") {
+        return json({ ok: true }, 200, { "set-cookie": auth.cookieHeader(req, false) });
       }
 
       if (path === "/api/bootstrap" && req.method === "GET") {
@@ -406,6 +418,44 @@ const server = Bun.serve({
         return json({ ok: true, cwd: supervisor.workspace, sessions, folders });
       }
 
+      if (path === "/api/rename-session" && req.method === "POST") {
+        const body = await readJson(req);
+        const name = requiredString(body, "name").replace(/\s+/g, " ").trim().slice(0, 120);
+        if (!name) throw new HttpError(400, "name is required");
+        const file = await chatFile(body);
+        if (file === (await openChatFile())) await supervisor.request("set_session_name", { name });
+        else await renameSessionFile(file, name);
+        return json({ ok: true, name });
+      }
+
+      if (path === "/api/delete-session" && req.method === "POST") {
+        const file = await chatFile(await readJson(req));
+        const wasOpen = file === (await openChatFile());
+        if (wasOpen) {
+          if (supervisor.isStreaming) throw new HttpError(409, "pi is still working in this chat; stop it first");
+          // pi keeps writing to the chat it has open, so it has to leave before the file can.
+          const moved = (await supervisor.request("new_session", {})) as Record<string, unknown>;
+          if (moved?.cancelled === true) throw new HttpError(409, "an extension kept this chat open");
+        }
+        await setAsideSession(file, deletedChatsDir);
+        return json({ ok: true, wasOpen });
+      }
+
+      if (path === "/api/storage" && req.method === "GET") {
+        return json({ ok: true, uploads: await uploadUsage(uploadsDir) });
+      }
+
+      if (path === "/api/clear-uploads" && req.method === "POST") {
+        return json({ ok: true, deleted: await clearUploads(uploadsDir) });
+      }
+
+      if (path === "/api/auto-compaction" && req.method === "POST") {
+        const { enabled } = await readJson(req);
+        if (typeof enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
+        await supervisor.request("set_auto_compaction", { enabled });
+        return json({ ok: true, enabled });
+      }
+
       if (path.startsWith("/api/")) return fail("not found", 404);
 
       const staticResponse = await serveStatic(req, url, defaultWebRoot());
@@ -419,6 +469,19 @@ const server = Bun.serve({
     }
   },
 });
+
+/** The chat a request names. Only files in pi-mobile's own chat folders can be renamed or removed. */
+async function chatFile(body: Record<string, unknown>): Promise<string> {
+  const root = supervisor.sessionDirOverride ? supervisor.sessionDir : supervisor.sessionsRoot;
+  const file = await sessionFileIn(root, requiredString(body, "path"));
+  if (!file) throw new HttpError(404, "no such chat");
+  return file;
+}
+
+async function openChatFile(): Promise<string | null> {
+  const state = await supervisor.request<{ sessionFile?: string }>("get_state");
+  return state.sessionFile && existsSync(state.sessionFile) ? realpathSync(state.sessionFile) : null;
+}
 
 function eventStream(req: Request): Response {
   const raw = req.headers.get("last-event-id");

@@ -1,4 +1,4 @@
-import { mkdir, open, unlink, type FileHandle } from "node:fs/promises";
+import { mkdir, open, readdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import { extname, join } from "node:path";
 
 export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
@@ -58,4 +58,28 @@ export async function saveUpload(
     throw error;
   }
   return { path, name, size };
+}
+
+async function uploadedFiles(dir: string): Promise<Array<{ path: string; size: number }>> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const files: Array<{ path: string; size: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const path = join(dir, entry.name);
+    const info = await stat(path).catch(() => null);
+    if (info) files.push({ path, size: info.size });
+  }
+  return files;
+}
+
+export async function uploadUsage(dir: string): Promise<{ count: number; bytes: number }> {
+  const files = await uploadedFiles(dir);
+  return { count: files.length, bytes: files.reduce((total, file) => total + file.size, 0) };
+}
+
+/** Delete the uploaded files themselves; anything else someone put in the folder stays. */
+export async function clearUploads(dir: string): Promise<number> {
+  const files = await uploadedFiles(dir);
+  for (const file of files) await unlink(file.path);
+  return files.length;
 }
